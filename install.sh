@@ -44,6 +44,7 @@ Harness Targets (combine any, or pass --all):
   --gemini           Configure Gemini CLI (~/.gemini/settings.json)
   --zed              Configure Zed (~/.config/zed/settings.json)
   --vscode           Configure VS Code Copilot MCP (User/mcp.json)
+  --t3-code          Configure T3 Code (~/.t3/userdata/settings.json)
 
 Install Modes:
   --binaries-only    Install binaries + skill only (do not touch MCP configs)
@@ -77,6 +78,7 @@ while [[ $# -gt 0 ]]; do
     --gemini) HARNESSES+=("gemini") ;;
     --zed) HARNESSES+=("zed") ;;
     --vscode) HARNESSES+=("vscode") ;;
+    --t3-code) HARNESSES+=("t3-code") ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -125,6 +127,7 @@ json_targets = [
     (home / ".config/opencode/opencode.json", "mcp"),
     (home / ".gemini/settings.json", "mcpServers"),
     (home / ".config/zed/settings.json", "context_servers"),
+    (home / ".t3/userdata/settings.json", "mcpServers"),
     (
         (home / "Library/Application Support/Code/User/mcp.json")
         if os_kind == "macos"
@@ -249,11 +252,11 @@ if [[ "${BINARIES_ONLY}" -eq 1 ]]; then
 fi
 
 if [[ "${ALL_HARNESSES}" -eq 1 ]]; then
-  HARNESSES=(antigravity codex claude-code claude-desktop cursor windsurf opencode gemini zed vscode)
+  HARNESSES=(antigravity codex claude-code claude-desktop cursor windsurf opencode gemini zed vscode t3-code)
 elif [[ "${#HARNESSES[@]}" -eq 0 ]]; then
   # Default: auto-detect all installed harnesses; fall back to Antigravity if none detected.
   ALL_HARNESSES=1
-  HARNESSES=(antigravity codex claude-code claude-desktop cursor windsurf opencode gemini zed vscode)
+  HARNESSES=(antigravity codex claude-code claude-desktop cursor windsurf opencode gemini zed vscode t3-code)
 fi
 
 python3 - "${BIN_DIR}" "${SKILL_SRC}" "${OS_KIND}" "${PLATFORM_BIN}" "${ALL_HARNESSES}" "${HARNESSES[@]}" << 'PY'
@@ -383,6 +386,31 @@ for h in targets:
         )
         if patch_json(p, "servers", {"type": "stdio", "command": cua_cmd, "args": [], "env": env_block}):
             configured.append(f"vscode ({p})")
+    elif h == "t3-code":
+        p = home / ".t3/userdata/settings.json"
+        t3_env = [
+            {"name": k, "value": v, "sensitive": False}
+            for k, v in env_block.items()
+        ]
+        t3_env.append({
+            "name": "PATH",
+            "value": f"{bin_dir}:/usr/local/bin:/usr/bin:/bin",
+            "sensitive": False,
+        })
+        if patch_json(
+            p,
+            "mcpServers",
+            {
+                "enabled": True,
+                "transport": {
+                    "type": "stdio",
+                    "command": cua_cmd,
+                    "args": [],
+                    "env": t3_env,
+                },
+            },
+        ):
+            configured.append(f"t3-code ({p})")
 
 print("[sky-computer-use-rs] installed binaries:")
 print(f"  - {bin_dir}/{platform_bin}")

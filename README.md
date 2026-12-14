@@ -23,7 +23,7 @@
 
 <p>
   <a href="#one-line-install-every-harness">One-Line Install</a> &bull;
-  <a href="#per-harness-commands">All 10 Harnesses</a> &bull;
+  <a href="#per-harness-commands">All 11 Harnesses</a> &bull;
   <a href="#architecture">Architecture</a> &bull;
   <a href="#workspace-crates">Crates &amp; Binaries</a> &bull;
   <a href="#usage--js-api">JS API</a> &bull;
@@ -67,6 +67,7 @@ curl -fsSL https://raw.githubusercontent.com/KawaseDev/sky-computer-use-rs/main/
 | **Gemini CLI** | `curl -fsSL https://raw.githubusercontent.com/KawaseDev/sky-computer-use-rs/main/install.sh \| bash -s -- --gemini` | `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/KawaseDev/sky-computer-use-rs/main/install.ps1))) -Gemini` |
 | **Zed** | `curl -fsSL https://raw.githubusercontent.com/KawaseDev/sky-computer-use-rs/main/install.sh \| bash -s -- --zed` | `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/KawaseDev/sky-computer-use-rs/main/install.ps1))) -Zed` |
 | **VS Code (Copilot)** | `curl -fsSL https://raw.githubusercontent.com/KawaseDev/sky-computer-use-rs/main/install.sh \| bash -s -- --vscode` | `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/KawaseDev/sky-computer-use-rs/main/install.ps1))) -VSCode` |
+| **T3 Code** | `curl -fsSL https://raw.githubusercontent.com/KawaseDev/sky-computer-use-rs/main/install.sh \| bash -s -- --t3-code` | `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/KawaseDev/sky-computer-use-rs/main/install.ps1))) -T3Code` |
 
 Combine any flags (`--antigravity --codex --claude-code --cursor`), pin a tag (`--version v0.1.0`), build from source (`--from-source`), or cleanly remove everything:
 

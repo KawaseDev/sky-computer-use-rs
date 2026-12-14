@@ -26,7 +26,8 @@ param(
     [switch]$OpenCode,
     [switch]$Gemini,
     [switch]$Zed,
-    [switch]$VSCode
+    [switch]$VSCode,
+    [switch]$T3Code
 )
 
 $ErrorActionPreference = "Stop"
@@ -100,6 +101,7 @@ if ($Uninstall) {
     Remove-JsonMcpEntry (Join-Path $HOME ".gemini\settings.json") "mcpServers"
     Remove-JsonMcpEntry (Join-Path $env:APPDATA "Zed\settings.json") "context_servers"
     Remove-JsonMcpEntry (Join-Path $env:APPDATA "Code\User\mcp.json") "servers"
+    Remove-JsonMcpEntry (Join-Path $HOME ".t3\userdata\settings.json") "mcpServers"
 
     $codexToml = Join-Path $HOME ".codex\config.toml"
     if (Test-Path $codexToml) {
@@ -197,11 +199,12 @@ try {
     if ($Gemini)        { $Explicit += "gemini" }
     if ($Zed)           { $Explicit += "zed" }
     if ($VSCode)        { $Explicit += "vscode" }
+    if ($T3Code)        { $Explicit += "t3-code" }
 
     $OnlyExisting = $false
     if ($All -or $Explicit.Count -eq 0) {
         $OnlyExisting = $true
-        $Explicit = @("antigravity", "codex", "claude-code", "claude-desktop", "cursor", "windsurf", "opencode", "gemini", "zed", "vscode")
+        $Explicit = @("antigravity", "codex", "claude-code", "claude-desktop", "cursor", "windsurf", "opencode", "gemini", "zed", "vscode", "t3-code")
     }
 
     $CuaCmd = Join-Path $BinDir "cua_repl.exe"
@@ -297,6 +300,16 @@ try {
                 $p = Join-Path $env:APPDATA "Code\User\mcp.json"
                 if (Set-JsonMcpEntry $p "servers" @{ type = "stdio"; command = $CuaCmd; args = @(); env = $EnvBlock } $OnlyExisting) {
                     $Configured += "vscode ($p)"
+                }
+            }
+            "t3-code" {
+                $p = Join-Path $HOME ".t3\userdata\settings.json"
+                $t3Env = @()
+                foreach ($kv in $EnvBlock.GetEnumerator()) {
+                    $t3Env += @{ name = $kv.Key; value = $kv.Value; sensitive = $false }
+                }
+                if (Set-JsonMcpEntry $p "mcpServers" @{ enabled = $true; transport = @{ type = "stdio"; command = $CuaCmd; args = @(); env = $t3Env } } $OnlyExisting) {
+                    $Configured += "t3-code ($p)"
                 }
             }
         }
