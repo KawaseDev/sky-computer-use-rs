@@ -269,13 +269,20 @@ targets = sys.argv[6:]
 home = Path.home()
 
 cua_cmd = f"{bin_dir}/cua_repl"
-env_block = {
+env_block_codex = {
     "CUA_REPL_ENABLED_SURFACES": "computer",
     "CUA_REPL_NODE_REPL_PATH": f"{bin_dir}/node_repl",
 }
 if os_kind == "linux":
-    env_block["OAI_SKY_LINUX_BIN"] = f"{bin_dir}/{platform_bin}"
-    env_block["OAI_SKY_LINUX_CLIENT"] = "auto"
+    env_block_codex["OAI_SKY_LINUX_BIN"] = f"{bin_dir}/{platform_bin}"
+    env_block_codex["OAI_SKY_LINUX_CLIENT"] = "auto"
+
+# Non-Codex harnesses (Antigravity, Claude, Cursor, etc.) do not have a separate
+# Codex "commentary" channel, so omit Codex's ::browser-complete instructions.
+env_block = {
+    **env_block_codex,
+    "CUA_REPL_OMIT_TASK_COMPLETION": "1",
+}
 
 def patch_json(path: Path, root_key: str, entry: dict):
     if only_if_parent_exists and not path.parent.exists() and not path.exists():
@@ -297,7 +304,7 @@ def patch_codex_toml(path: Path):
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
     text = path.read_text(encoding="utf-8") if path.exists() else ""
-    env_lines = "\n".join(f'{k} = "{v}"' for k, v in env_block.items())
+    env_lines = "\n".join(f'{k} = "{v}"' for k, v in env_block_codex.items())
     block = (
         '[mcp_servers.codex-sky]\n'
         f'command = "{cua_cmd}"\n'

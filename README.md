@@ -118,6 +118,7 @@ Replace `/home/USER` with your `$HOME` path.
       "args": [],
       "env": {
         "CUA_REPL_ENABLED_SURFACES": "computer",
+        "CUA_REPL_OMIT_TASK_COMPLETION": "1",
         "CUA_REPL_NODE_REPL_PATH": "/home/USER/.local/bin/node_repl",
         "OAI_SKY_LINUX_BIN": "/home/USER/.local/bin/sky_linux",
         "OAI_SKY_LINUX_CLIENT": "auto"
@@ -151,6 +152,7 @@ OAI_SKY_LINUX_CLIENT = "auto"
       "args": [],
       "env": {
         "CUA_REPL_ENABLED_SURFACES": "computer",
+        "CUA_REPL_OMIT_TASK_COMPLETION": "1",
         "CUA_REPL_NODE_REPL_PATH": "/home/USER/.local/bin/node_repl",
         "OAI_SKY_LINUX_BIN": "/home/USER/.local/bin/sky_linux",
         "OAI_SKY_LINUX_CLIENT": "auto"
@@ -209,6 +211,7 @@ OAI_SKY_LINUX_CLIENT = "auto"
       "args": [],
       "env": {
         "CUA_REPL_ENABLED_SURFACES": "computer",
+        "CUA_REPL_OMIT_TASK_COMPLETION": "1",
         "CUA_REPL_NODE_REPL_PATH": "/home/USER/.local/bin/node_repl",
         "OAI_SKY_LINUX_BIN": "/home/USER/.local/bin/sky_linux",
         "OAI_SKY_LINUX_CLIENT": "auto"
@@ -320,6 +323,7 @@ printf '{"id":1,"command":"list_windows","input":{}}\n' | sky_linux --client aut
 | Variable | Default | Effect |
 | :--- | :--- | :--- |
 | `CUA_REPL_ENABLED_SURFACES` | *(required)* | Enabled surfaces: `computer`, `browser`, or `computer,browser` |
+| `CUA_REPL_OMIT_TASK_COMPLETION` | `0` | Set to `1` on non-Codex harnesses (Antigravity, Claude, Cursor, etc.) to omit Codex-only `::browser-complete` commentary instructions |
 | `CUA_REPL_BROWSER_ENV` | unset | Browser doc mode: `codex-app`, `training`, `cloud`, or `orbit` |
 | `CUA_REPL_NODE_REPL_PATH` | sibling `node_repl` | Absolute path to `node_repl` binary |
 | `OAI_SKY_LINUX_BIN` | sibling `sky_linux` | Override path to `sky_linux` binary |

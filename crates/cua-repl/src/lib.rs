@@ -15,6 +15,7 @@ pub const ENV_UNTRUSTED_ENV_ALLOWLIST: &str = "NODE_REPL_UNTRUSTED_ENV_ALLOWLIST
 pub const ENV_TRUSTED_SERVICES: &str = "NODE_REPL_TRUSTED_SERVICES";
 pub const ENV_JS_BANNER: &str = "NODE_REPL_JS_BANNER";
 pub const ENV_TOOL_OVERRIDES: &str = "NODE_REPL_TOOL_OVERRIDES";
+pub const ENV_OMIT_TASK_COMPLETION: &str = "CUA_REPL_OMIT_TASK_COMPLETION";
 
 pub const BROWSER_SERVICE_SPEC: &str = "@oai/browser-desktop/service";
 pub const SKY_SERVICE_SPEC: &str = "@oai/sky/service";
@@ -298,7 +299,11 @@ pub fn create_launch_environment(
         description_parts.push(instructions::AUDIO_MD.trim_end().to_string());
     }
 
-    if !enabled_surfaces.is_empty() {
+    let omit_task_completion = matches!(
+        env.get(ENV_OMIT_TASK_COMPLETION).map(|v| v.trim()),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    );
+    if !enabled_surfaces.is_empty() && !omit_task_completion {
         description_parts.push(instructions::TASK_COMPLETION_MD.trim_end().to_string());
     }
 
@@ -958,5 +963,22 @@ mod tests {
         assert_eq!(resolved, sibling);
 
         let _ = std::fs::remove_dir_all(&unique_dir);
+    }
+
+    #[test]
+    fn omit_task_completion_strips_codex_browser_complete_directives() {
+        let mut env = HashMap::new();
+        env.insert(ENV_ENABLED_SURFACES.to_string(), "computer".to_string());
+        env.insert(ENV_OMIT_TASK_COMPLETION.to_string(), "1".to_string());
+
+        let launch = create_launch_environment(&env, Platform::Linux).unwrap();
+        let overrides: serde_json::Value =
+            serde_json::from_str(launch.get(ENV_TOOL_OVERRIDES).unwrap()).unwrap();
+        let js_desc = overrides["tools"]["js"]["description"].as_str().unwrap();
+
+        assert!(!js_desc.contains("::browser-complete"));
+        assert!(!js_desc.contains(instructions::TASK_COMPLETION_MD.trim_end()));
+        assert!(js_desc.contains(instructions::linux::DESCRIPTION_MD.trim_end()));
+        assert!(js_desc.contains(instructions::linux::OUTPUT_MD.trim_end()));
     }
 }

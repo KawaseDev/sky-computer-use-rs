@@ -208,9 +208,10 @@ try {
     $NodeReplPath = Join-Path $BinDir "node_repl.exe"
     $SkyWinPath = Join-Path $BinDir "sky_windows.exe"
     $EnvBlock = @{
-        "CUA_REPL_ENABLED_SURFACES" = "computer"
-        "CUA_REPL_NODE_REPL_PATH"   = $NodeReplPath
-        "OAI_SKY_WINDOWS_BIN"       = $SkyWinPath
+        "CUA_REPL_ENABLED_SURFACES"     = "computer"
+        "CUA_REPL_OMIT_TASK_COMPLETION" = "1"
+        "CUA_REPL_NODE_REPL_PATH"       = $NodeReplPath
+        "OAI_SKY_WINDOWS_BIN"           = $SkyWinPath
     }
 
     $Configured = @()

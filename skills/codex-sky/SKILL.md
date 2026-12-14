@@ -67,3 +67,4 @@ Use this skill to control native Linux (Wayland/Hyprland and X11) desktop applic
   - `at_spi` exposes interactive AT-SPI2 element indices usable with `click(idx)`, `scroll(idx, ...)`, `typeText(text, idx)`, and `performSecondaryAction(idx, action)`.
   - `x11` fallback represents only the window hierarchy — use window-relative `[x, y]` coordinates instead of element indices.
 - Compound multi-step scripts cleanly inside one `js` call (with short waits/checks) instead of burning separate turns for trivial sequences, and always release any `key_down` / `drag_handle` / `clipboard_read` resources you open.
+- Never emit Codex-only `::browser-complete{...}` commentary directives in Antigravity or other non-Codex harnesses; keep calling tools normally until the user's task is complete.
