@@ -343,6 +343,42 @@ pub struct StartAudioRecordingInput {
     pub max_duration_ms: Option<u64>,
 }
 
+fn default_stop_on_error() -> bool {
+    true
+}
+
+/// A single step inside a native `batch` request executed in one IPC roundtrip.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchStep {
+    pub command: String,
+    #[serde(default)]
+    pub input: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<u64>,
+}
+
+/// Input payload for executing multiple desktop commands sequentially in one roundtrip.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchInput {
+    pub steps: Vec<BatchStep>,
+    #[serde(default = "default_stop_on_error")]
+    pub stop_on_error: bool,
+}
+
+/// Per-step result entry returned by `batch`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchStepResult {
+    pub index: usize,
+    pub command: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub output: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // NDJSON Server Framing (`sky_linux_x64 server`)
 // ---------------------------------------------------------------------------

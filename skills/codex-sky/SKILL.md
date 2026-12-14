@@ -48,7 +48,32 @@ Use this skill to control native Linux (Wayland/Hyprland and X11) desktop applic
    await app.drag([100, 100], [400, 300]);
    await app.performSecondaryAction(3, "toggle");
    ```
-4. **Full-Desktop Primitives (`cua.computer`)** — When you need full-screen screenshots, desktop-absolute pointer input, held keys, drag handles, or clipboard snapshots:
+4. **Batch Multi-Step Flows (Preferred)** — Combine discovery, binding, multiple actions, short waits, and a final verification screenshot/AX read into ONE `js` call using native `app.batch(...)`, `cua.batch(...)`, `cua.waitForWindow(...)`, and `cua.sleep(ms)` (executes in a single IPC roundtrip):
+   ```javascript
+   const win = await cua.waitForWindow(/minecraft/i, { timeoutMs: 10000 });
+   const app = await cua.getApp({ windowId: win.id });
+   await app.batch([
+     { activate: true },
+     { click: [634, 468], delayMs: 800 },
+     { click: [640, 320], delayMs: 500 },
+     { pressKey: "Return" },
+     { sleep: 1000 },
+     { screenshot: true },
+   ]);
+   ```
+   Or desktop-wide batching:
+   ```javascript
+   await cua.batch([
+     { move: [900, 500] },
+     { click: [900, 500], delayMs: 200 },
+     { pressKey: "ctrl+l" },
+     { typeText: "https://example.com" },
+     { pressKey: "Return" },
+     { sleep: 800 },
+     { screenshot: true },
+   ]);
+   ```
+5. **Full-Desktop Primitives (`cua.computer`)** — When you need full-screen screenshots, desktop-absolute pointer input, held keys, drag handles, or clipboard snapshots:
    ```javascript
    const shots = await cua.computer.get_screenshot();
    await nodeRepl.emitImage(shots[0].bytes);

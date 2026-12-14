@@ -360,6 +360,32 @@ export async function invoke(repl, request, target) {
   if (request.type === "execute" && request.method === "stop_audio_recording" && res) {
     res = hydrateWireMedia(res);
   }
+  if (request.type === "execute" && request.method === "batch" && Array.isArray(res)) {
+    res = res.map((step) => {
+      if (!step || !step.ok) return step;
+      if (step.command === "get_screenshot" && Array.isArray(step.output)) {
+        return { ...step, output: step.output.map(hydrateWireMedia) };
+      }
+      if (
+        step.command === "get_window_state" &&
+        target === "linux" &&
+        step.output &&
+        typeof step.output === "object"
+      ) {
+        return {
+          ...step,
+          output: {
+            ...step.output,
+            ax_tree: accessibility_tree(step.output.ax_tree, step.output.focused_modal),
+            screenshots: Array.isArray(step.output.screenshots)
+              ? step.output.screenshots.map(hydrateWireMedia)
+              : [],
+          },
+        };
+      }
+      return step;
+    });
+  }
   return res != null ? res : undefined;
 }
 
@@ -662,6 +688,150 @@ export function bind_linux_app(computer, initialWindow) {
         action,
       });
     },
+    async batch(actions, options = {}) {
+      if (!Array.isArray(actions)) {
+        throw new Error("app.batch(actions) expects an array of action objects.");
+      }
+      const stopOnError = options?.stopOnError !== false;
+      const emit = options?.emit;
+      const steps = [];
+      for (const act of actions) {
+        if (!act || typeof act !== "object") {
+          throw new Error("Each app.batch step must be an object.");
+        }
+        const delay_ms = act.delayMs ?? act.delay_ms;
+        if (act.command) {
+          const inp = { ...(act.input || {}) };
+          if (act.command !== "sleep" && inp.window === undefined) {
+            inp.window = currentWindow;
+          }
+          steps.push({ command: act.command, input: inp, ...(delay_ms != null ? { delay_ms } : {}) });
+        } else if (act.sleep !== undefined || act.sleepMs !== undefined || act.wait !== undefined) {
+          const ms = act.sleep ?? act.sleepMs ?? act.wait;
+          steps.push({ command: "sleep", input: { ms: Math.max(0, Math.round(Number(ms) || 0)) } });
+        } else if (act.click !== undefined) {
+          const c = Array.isArray(act.click) || typeof act.click === "number" || typeof act.click === "string"
+            ? { target: act.click }
+            : act.click;
+          const req = { window: currentWindow };
+          if (Array.isArray(c.target)) {
+            req.x = c.target[0];
+            req.y = c.target[1];
+          } else if (c.x !== undefined && c.y !== undefined) {
+            req.x = c.x;
+            req.y = c.y;
+          } else if (c.target !== undefined || c.element !== undefined || c.elementId !== undefined) {
+            req.element_id = String(c.target ?? c.element ?? c.elementId);
+          }
+          if (c.mouseButton ?? c.mouse_button) req.mouse_button = c.mouseButton ?? c.mouse_button;
+          if (c.clickCount ?? c.click_count) req.click_count = c.clickCount ?? c.click_count;
+          if (c.key !== undefined) req.key = c.key;
+          if (c.durationMs ?? c.duration) req.duration = c.durationMs ?? c.duration;
+          steps.push({ command: "click", input: req, ...(delay_ms != null ? { delay_ms } : {}) });
+        } else if (act.move !== undefined) {
+          const pt = Array.isArray(act.move) ? { x: act.move[0], y: act.move[1] } : act.move;
+          steps.push({ command: "move", input: { window: currentWindow, x: pt.x, y: pt.y, ...(pt.key ? { key: pt.key } : {}) }, ...(delay_ms != null ? { delay_ms } : {}) });
+        } else if (act.drag !== undefined) {
+          const path = Array.isArray(act.drag)
+            ? act.drag.map((p) => (Array.isArray(p) ? { x: p[0], y: p[1] } : p))
+            : [
+                Array.isArray(act.drag.from) ? { x: act.drag.from[0], y: act.drag.from[1] } : act.drag.from,
+                Array.isArray(act.drag.to) ? { x: act.drag.to[0], y: act.drag.to[1] } : act.drag.to,
+              ];
+          steps.push({ command: "drag", input: { window: currentWindow, path, ...(act.key ? { key: act.key } : {}) }, ...(delay_ms != null ? { delay_ms } : {}) });
+        } else if (act.scroll !== undefined) {
+          const s = act.scroll;
+          const req = { window: currentWindow, direction: s.direction };
+          if (Array.isArray(s.target)) {
+            req.x = s.target[0];
+            req.y = s.target[1];
+          } else if (s.x !== undefined && s.y !== undefined) {
+            req.x = s.x;
+            req.y = s.y;
+          } else if (s.target !== undefined || s.element !== undefined) {
+            req.element_id = String(s.target ?? s.element);
+          }
+          if (s.pixels !== undefined) req.pixels = positivePixels(s.pixels);
+          if (s.key !== undefined) req.key = s.key;
+          steps.push({ command: "scroll", input: req, ...(delay_ms != null ? { delay_ms } : {}) });
+        } else if (act.pressKey !== undefined) {
+          const pk = typeof act.pressKey === "string" ? { key: act.pressKey } : act.pressKey;
+          const req = { window: currentWindow, key: pk.key };
+          if (pk.durationMs ?? pk.duration) req.duration = pk.durationMs ?? pk.duration;
+          steps.push({ command: "press_key", input: req, ...(delay_ms != null ? { delay_ms } : {}) });
+        } else if (act.typeText !== undefined) {
+          const tt = typeof act.typeText === "string" ? { text: act.typeText, element: act.element } : act.typeText;
+          const req = { window: currentWindow, text: tt.text };
+          if (tt.element !== undefined || tt.elementId !== undefined) {
+            req.element_id = String(tt.element ?? tt.elementId);
+          }
+          steps.push({ command: "type_text", input: req, ...(delay_ms != null ? { delay_ms } : {}) });
+        } else if (act.typeCharacters !== undefined) {
+          steps.push({ command: "type_characters", input: { window: currentWindow, text: String(act.typeCharacters) }, ...(delay_ms != null ? { delay_ms } : {}) });
+        } else if (act.paste !== undefined) {
+          const p = typeof act.paste === "string" ? { text: act.paste } : act.paste;
+          requirePlainText(p.format, "Linux");
+          steps.push({ command: "type_text", input: { window: currentWindow, text: p.text }, ...(delay_ms != null ? { delay_ms } : {}) });
+        } else if (act.secondaryAction !== undefined) {
+          steps.push({
+            command: "perform_secondary_action",
+            input: {
+              window: currentWindow,
+              element_id: String(act.secondaryAction.element ?? act.secondaryAction.elementId),
+              action: act.secondaryAction.action,
+            },
+            ...(delay_ms != null ? { delay_ms } : {}),
+          });
+        } else if (act.activate) {
+          steps.push({ command: "activate_window", input: { window: currentWindow }, ...(delay_ms != null ? { delay_ms } : {}) });
+        } else if (act.screenshot || act.ax || act.axAndScreenshot) {
+          steps.push({
+            command: "get_window_state",
+            input: {
+              window: initialWindow,
+              include_screenshot: Boolean(act.screenshot || act.axAndScreenshot),
+              follow_focused_modal: true,
+              ...(typeof act.query === "string" ? { query: act.query } : {}),
+            },
+            ...(delay_ms != null ? { delay_ms } : {}),
+          });
+        } else {
+          throw new Error(`Unsupported app.batch action keys: ${Object.keys(act).join(", ")}`);
+        }
+      }
+
+      if (options?.emitFinalScreenshot || options?.emitFinalAX) {
+        steps.push({
+          command: "get_window_state",
+          input: {
+            window: initialWindow,
+            include_screenshot: Boolean(options.emitFinalScreenshot),
+            follow_focused_modal: true,
+          },
+        });
+      }
+
+      const results = await computer.batch({ steps, stop_on_error: stopOnError });
+      for (let i = 0; i < results.length; i++) {
+        const r = results[i];
+        if (!r.ok && stopOnError) {
+          throw new Error(`app.batch failed at step ${r.index} (${r.command}): ${r.error}`);
+        }
+        if (r.ok && r.command === "get_window_state" && r.output) {
+          currentWindow = r.output.window;
+          const act = actions[i];
+          const wantsAX = act ? Boolean(act.ax || act.axAndScreenshot) : Boolean(options?.emitFinalAX);
+          const wantsShot = act ? Boolean(act.screenshot || act.axAndScreenshot) : Boolean(options?.emitFinalScreenshot);
+          if (wantsAX) {
+            emitText(`Accessibility source: ${r.output.ax_tree_source}\n${r.output.ax_tree.to_string()}`, { emit });
+          }
+          if (wantsShot && Array.isArray(r.output.screenshots) && r.output.screenshots[0]) {
+            await emitImage(r.output.screenshots[0].bytes, { emit });
+          }
+        }
+      }
+      return results;
+    },
   };
 }
 
@@ -683,7 +853,11 @@ const DOCS_TEXT = [
   "  - await cua.getState(options?): inspect apps and browsers",
   "  - await cua.listApps(options?): list desktop apps and windows",
   "  - await cua.listWindows(options?): list desktop windows",
-  "  - await cua.getApp({ windowId }): bind a Linux app handle (getAXState, getScreenshot, getAXStateAndScreenshot, click, drag, scroll, paste, pressKey, typeCharacters, typeText, performSecondaryAction)",
+  "  - await cua.waitForWindow(matcher, { timeoutMs?, intervalMs? }?): wait for a window matching string/regex/predicate",
+  "  - await cua.sleep(ms): pause for ms milliseconds",
+  "  - await cua.getApp({ windowId } | appName): bind a Linux app handle (getAXState, getScreenshot, getAXStateAndScreenshot, click, drag, scroll, paste, pressKey, typeCharacters, typeText, performSecondaryAction, batch)",
+  "  - await app.batch(actions, options?): run multiple window actions + sleeps + screenshot/AX in ONE native IPC roundtrip",
+  "  - await cua.batch(steps, options?): run multiple desktop-wide actions + sleeps + screenshot in ONE native IPC roundtrip",
   "  - cua.rewriteDocumentation(): re-emit documentation",
 ].join("\n");
 
@@ -727,12 +901,115 @@ export async function create_tinysky_alt(options = {}) {
     rewriteDocumentation,
     getState,
     initialize: getState,
+    sleep(ms) {
+      return new Promise((resolve) => setTimeout(resolve, Math.max(0, Number(ms) || 0)));
+    },
   };
 
   if (computer !== undefined) {
     api.computer = computer;
     api.listApps = listApps;
     api.listWindows = listWindows;
+    api.waitForWindow = async function waitForWindow(matcher, opts = {}) {
+      const timeoutMs = Number(opts?.timeoutMs ?? 10000);
+      const intervalMs = Math.max(50, Number(opts?.intervalMs ?? 250));
+      const deadline = Date.now() + timeoutMs;
+      const matches = (w) => {
+        if (typeof matcher === "function") return Boolean(matcher(w));
+        if (matcher instanceof RegExp) {
+          return matcher.test(String(w.title ?? "")) || matcher.test(String(w.app ?? ""));
+        }
+        const q = String(matcher ?? "").toLowerCase();
+        return (
+          String(w.app ?? "").toLowerCase().includes(q) ||
+          String(w.title ?? "").toLowerCase().includes(q)
+        );
+      };
+      while (true) {
+        const wins = await computer.list_windows();
+        const hit = wins.find(matches);
+        if (hit) return hit;
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out waiting for window matching ${String(matcher)} after ${timeoutMs}ms`);
+        }
+        await api.sleep(intervalMs);
+      }
+    };
+    api.batch = async function batch(actions, options = {}) {
+      if (!Array.isArray(actions)) {
+        throw new Error("cua.batch(actions) expects an array of step objects.");
+      }
+      const stopOnError = options?.stopOnError !== false;
+      const emit = options?.emit;
+      const steps = actions.map((act) => {
+        if (!act || typeof act !== "object") {
+          throw new Error("Each cua.batch step must be an object.");
+        }
+        const delay_ms = act.delayMs ?? act.delay_ms;
+        if (act.command) {
+          return { command: act.command, input: act.input ?? {}, ...(delay_ms != null ? { delay_ms } : {}) };
+        }
+        if (act.sleep !== undefined || act.sleepMs !== undefined || act.wait !== undefined) {
+          return { command: "sleep", input: { ms: Math.max(0, Math.round(Number(act.sleep ?? act.sleepMs ?? act.wait) || 0)) } };
+        }
+        if (act.click !== undefined) {
+          const c = Array.isArray(act.click) ? { x: act.click[0], y: act.click[1] } : act.click;
+          return { command: "click", input: c, ...(delay_ms != null ? { delay_ms } : {}) };
+        }
+        if (act.move !== undefined) {
+          const m = Array.isArray(act.move) ? { x: act.move[0], y: act.move[1] } : act.move;
+          return { command: "move", input: m, ...(delay_ms != null ? { delay_ms } : {}) };
+        }
+        if (act.moveRelative !== undefined) {
+          const m = Array.isArray(act.moveRelative) ? { dx: act.moveRelative[0], dy: act.moveRelative[1] } : act.moveRelative;
+          return { command: "move_relative", input: m, ...(delay_ms != null ? { delay_ms } : {}) };
+        }
+        if (act.drag !== undefined) {
+          const path = Array.isArray(act.drag)
+            ? act.drag.map((p) => (Array.isArray(p) ? { x: p[0], y: p[1] } : p))
+            : act.drag.path;
+          return { command: "drag", input: { path, ...(act.window ? { window: act.window } : {}), ...(act.key ? { key: act.key } : {}) }, ...(delay_ms != null ? { delay_ms } : {}) };
+        }
+        if (act.scroll !== undefined) {
+          return { command: "scroll", input: act.scroll, ...(delay_ms != null ? { delay_ms } : {}) };
+        }
+        if (act.pressKey !== undefined) {
+          const pk = typeof act.pressKey === "string" ? { key: act.pressKey } : act.pressKey;
+          return { command: "press_key", input: pk, ...(delay_ms != null ? { delay_ms } : {}) };
+        }
+        if (act.keyDown !== undefined) {
+          return { command: "key_down", input: typeof act.keyDown === "string" ? { key: act.keyDown } : act.keyDown, ...(delay_ms != null ? { delay_ms } : {}) };
+        }
+        if (act.keyUp !== undefined) {
+          return { command: "key_up", input: typeof act.keyUp === "string" ? { key: act.keyUp } : act.keyUp, ...(delay_ms != null ? { delay_ms } : {}) };
+        }
+        if (act.typeText !== undefined) {
+          return { command: "type_text", input: typeof act.typeText === "string" ? { text: act.typeText } : act.typeText, ...(delay_ms != null ? { delay_ms } : {}) };
+        }
+        if (act.launchApp !== undefined) {
+          return { command: "launch_app", input: { app: String(act.launchApp) }, ...(delay_ms != null ? { delay_ms } : {}) };
+        }
+        if (act.activateWindow !== undefined) {
+          const w = typeof act.activateWindow === "number" ? { id: act.activateWindow } : act.activateWindow;
+          return { command: "activate_window", input: { window: w }, ...(delay_ms != null ? { delay_ms } : {}) };
+        }
+        if (act.screenshot) {
+          return { command: "get_screenshot", input: typeof act.screenshot === "object" ? act.screenshot : {}, ...(delay_ms != null ? { delay_ms } : {}) };
+        }
+        throw new Error(`Unsupported cua.batch step keys: ${Object.keys(act).join(", ")}`);
+      });
+
+      const results = await computer.batch({ steps, stop_on_error: stopOnError });
+      for (const r of results) {
+        if (!r.ok && stopOnError) {
+          throw new Error(`cua.batch failed at step ${r.index} (${r.command}): ${r.error}`);
+        }
+        if (r.ok && r.command === "get_screenshot" && Array.isArray(r.output) && r.output[0]) {
+          await emitImage(r.output[0].bytes, { emit });
+        }
+      }
+      return results;
+    };
     api.getApp = async function getApp(target) {
       let win;
       if (typeof target === "string" && target.trim().length > 0) {

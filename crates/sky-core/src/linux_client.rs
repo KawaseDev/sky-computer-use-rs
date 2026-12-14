@@ -2,12 +2,12 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use serde_json::{Value, json};
 use sky_protocol::{
-    ActivateWindowInput, ClickInput, ClipboardReadInput, ClipboardReleaseInput,
-    ClipboardWriteInput, DragHandleInput, DragInput, GetScreenshotInput, GetWindowStateInput,
-    KeyDownInput, KeyUpInput, LaunchAppInput, LinuxOptions, ListAppsApp, MediaPayload, MoveInput,
-    MoveRelativeInput, PerformSecondaryActionInput, PressKeyInput, ScreenshotRef, ScrollInput,
-    SkyError, StartAudioRecordingInput, TypeCharactersInput, TypeTextInput, Window, WindowState,
-    WindowStateRaw,
+    ActivateWindowInput, BatchInput, BatchStepResult, ClickInput, ClipboardReadInput,
+    ClipboardReleaseInput, ClipboardWriteInput, DragHandleInput, DragInput, GetScreenshotInput,
+    GetWindowStateInput, KeyDownInput, KeyUpInput, LaunchAppInput, LinuxOptions, ListAppsApp,
+    MediaPayload, MoveInput, MoveRelativeInput, PerformSecondaryActionInput, PressKeyInput,
+    ScreenshotRef, ScrollInput, SkyError, StartAudioRecordingInput, TypeCharactersInput,
+    TypeTextInput, Window, WindowState, WindowStateRaw, normalize_window_target,
 };
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -40,6 +40,7 @@ pub const FULL_DESKTOP_METHODS: &[&str] = &[
     "clipboard_read",
     "clipboard_write",
     "clipboard_release",
+    "batch",
 ];
 
 pub const AUDIO_METHODS: &[&str] = &["start_audio_recording", "stop_audio_recording"];
@@ -380,6 +381,93 @@ impl LinuxSkyClient {
             .await
     }
 
+    /// 22. `batch` (executes multiple commands in a single `sky_linux` IPC roundtrip)
+    pub async fn batch(&self, mut input: BatchInput) -> Result<Vec<BatchStepResult>, SkyError> {
+        {
+            let ids = self.element_ids.lock().unwrap_or_else(|e| e.into_inner());
+            for step in &mut input.steps {
+                normalize_window_target(&mut step.input);
+                if matches!(
+                    step.command.as_str(),
+                    "click" | "scroll" | "type_text" | "perform_secondary_action"
+                ) {
+                    let win_id = step
+                        .input
+                        .get("window")
+                        .and_then(|w| w.get("id"))
+                        .and_then(Value::as_u64)
+                        .and_then(|id| u32::try_from(id).ok());
+                    let elem_id = step
+                        .input
+                        .get("element_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    if let Some(eid) = elem_id {
+                        if let Some(resolved) = ids.resolve(win_id, Some(&eid))? {
+                            if let Some(obj) = step.input.as_object_mut() {
+                                obj.insert("element_id".to_string(), Value::String(resolved));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let queries: Vec<bool> = input
+            .steps
+            .iter()
+            .map(|s| {
+                s.input
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .is_some_and(|q| !q.is_empty())
+            })
+            .collect();
+
+        let val = self.call_action("batch", serde_json::to_value(&input)?).await?;
+        let mut results: Vec<BatchStepResult> = serde_json::from_value(val)?;
+
+        for res in &mut results {
+            if !res.ok {
+                continue;
+            }
+            if res.command == "get_screenshot" {
+                let refs: Vec<ScreenshotRef> = if res.output.is_array() {
+                    serde_json::from_value(res.output.clone())?
+                } else {
+                    vec![serde_json::from_value(res.output.clone())?]
+                };
+                let mut hydrated = Vec::with_capacity(refs.len());
+                for raw in refs {
+                    let bytes = tokio::fs::read(&raw.filepath).await?;
+                    hydrated.push(MediaPayload::from_bytes(raw.filepath, bytes, "image/jpeg"));
+                }
+                res.output = serde_json::to_value(hydrated)?;
+            } else if res.command == "get_window_state" {
+                let mut raw: WindowStateRaw = serde_json::from_value(res.output.clone())?;
+                let filtered = queries.get(res.index).copied().unwrap_or(false);
+                {
+                    let mut ids = self.element_ids.lock().unwrap_or_else(|e| e.into_inner());
+                    ids.assign(&mut raw.ax_tree, raw.window.id, filtered);
+                }
+                let mut screenshots = Vec::with_capacity(raw.screenshots.len());
+                for s in raw.screenshots {
+                    let bytes = tokio::fs::read(&s.filepath).await?;
+                    screenshots.push(MediaPayload::from_bytes(s.filepath, bytes, "image/jpeg"));
+                }
+                res.output = serde_json::to_value(WindowState {
+                    window: raw.window,
+                    focused_modal: raw.focused_modal,
+                    ax_tree: raw.ax_tree,
+                    ax_tree_source: raw.ax_tree_source,
+                    screenshots,
+                })?;
+            }
+        }
+
+        Ok(results)
+    }
+
     // -----------------------------------------------------------------------
     // Optional audio methods (enabled only when SKY_ENABLE_AUDIO == "1")
     // -----------------------------------------------------------------------
@@ -463,7 +551,7 @@ done
             false,
         );
 
-        assert_eq!(client.methods().len(), 21);
+        assert_eq!(client.methods().len(), 22);
         assert!(!client.audio_enabled());
 
         // Screenshot hydration

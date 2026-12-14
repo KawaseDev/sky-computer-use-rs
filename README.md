@@ -296,12 +296,27 @@ const state = await cua.getState();
 const app = await cua.getApp({ windowId: state.apps[0].windows[0].id });
 await app.getAXStateAndScreenshot();
 
-// 3. Semantic AT-SPI2 interaction (0-based element indices) or window-relative coords
-await app.click(0);
-await app.typeText("hello from rust", 1);
-await app.pressKey("ctrl+s");
-await app.scroll(2, "down", { pixels: 400 });
-await app.drag([100, 120], [420, 360]);
+// 3. Batch multi-step actions + waits + verification screenshot in ONE native roundtrip
+await app.batch([
+  { activate: true },
+  { click: 0, delayMs: 300 },
+  { typeText: "hello from rust", element: 1 },
+  { pressKey: "Return" },
+  { sleep: 500 },
+  { scroll: { target: 2, direction: "down", pixels: 400 } },
+  { screenshot: true },
+]);
+
+// Or desktop-wide batching & window waiting:
+const win = await cua.waitForWindow(/firefox/i, { timeoutMs: 10000 });
+await cua.batch([
+  { activateWindow: win },
+  { pressKey: "ctrl+l" },
+  { typeText: "https://example.com" },
+  { pressKey: "Return" },
+  { sleep: 800 },
+  { screenshot: true },
+]);
 
 // 4. Full-desktop primitives via cua.computer
 const shots = await cua.computer.get_screenshot();

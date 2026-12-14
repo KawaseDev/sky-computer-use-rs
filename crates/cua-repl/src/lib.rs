@@ -21,6 +21,7 @@ pub const BROWSER_SERVICE_SPEC: &str = "@oai/browser-desktop/service";
 pub const SKY_SERVICE_SPEC: &str = "@oai/sky/service";
 pub const UNTRUSTED_ENV_ALLOWLIST_APPEND: &str =
     "CUA_REPL_ENABLED_SURFACES,CUA_REPL_BROWSER_ENV";
+pub const BATCHING_GUIDANCE_MD: &str = "Batching & efficiency: Combine discovery, window binding, multi-step UI actions, waits, and a final verification screenshot/AX snapshot into a single `js` call whenever steps are predictable instead of burning one turn per click. Use `await app.batch([...])` (window-scoped), `await cua.batch([...])` (desktop-wide), `await cua.waitForWindow(matcher)`, and `await cua.sleep(ms)` to run full sequences in one native roundtrip.";
 
 pub mod instructions {
     pub const BANNER_JS: &str = include_str!("../instructions/banner.js");
@@ -305,6 +306,8 @@ pub fn create_launch_environment(
     );
     if !enabled_surfaces.is_empty() && !omit_task_completion {
         description_parts.push(instructions::TASK_COMPLETION_MD.trim_end().to_string());
+    } else if !enabled_surfaces.is_empty() && omit_task_completion {
+        description_parts.push(BATCHING_GUIDANCE_MD.to_string());
     }
 
     let tool_overrides = ToolOverrides {
@@ -978,6 +981,7 @@ mod tests {
 
         assert!(!js_desc.contains("::browser-complete"));
         assert!(!js_desc.contains(instructions::TASK_COMPLETION_MD.trim_end()));
+        assert!(js_desc.contains("app.batch"));
         assert!(js_desc.contains(instructions::linux::DESCRIPTION_MD.trim_end()));
         assert!(js_desc.contains(instructions::linux::OUTPUT_MD.trim_end()));
     }

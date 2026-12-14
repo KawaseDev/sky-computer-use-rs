@@ -9,12 +9,13 @@ use std::time::Duration;
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
 use sky_protocol::{
-    ActivateWindowInput, ClickInput, ClipboardReadInput, ClipboardReleaseInput,
-    ClipboardWriteInput, DesktopSessionInfo, DragInput, GetScreenshotInput, GetWindowStateInput,
-    KeyDownInput, KeyUpInput, LaunchAppInput, LinuxOptions, MediaPayload, MouseButton, MoveInput,
-    MoveRelativeInput, PerformSecondaryActionInput, Point, PressKeyInput, ScrollInput, SkyError,
-    SkyOptions, SkyServiceConfiguration, SkyServiceRequest, SkyTarget, StartAudioRecordingInput,
-    TypeCharactersInput, TypeTextInput, WindowState, WireLinuxWindowState, normalize_window_target,
+    ActivateWindowInput, BatchInput, BatchStepResult, ClickInput, ClipboardReadInput,
+    ClipboardReleaseInput, ClipboardWriteInput, DesktopSessionInfo, DragInput, GetScreenshotInput,
+    GetWindowStateInput, KeyDownInput, KeyUpInput, LaunchAppInput, LinuxOptions, MediaPayload,
+    MouseButton, MoveInput, MoveRelativeInput, PerformSecondaryActionInput, Point, PressKeyInput,
+    ScrollInput, SkyError, SkyOptions, SkyServiceConfiguration, SkyServiceRequest, SkyTarget,
+    StartAudioRecordingInput, TypeCharactersInput, TypeTextInput, WindowState,
+    WireLinuxWindowState, normalize_window_target,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
@@ -233,6 +234,10 @@ impl SkyRuntimeBackend for LinuxSkyClient {
                 "clipboard_release" => {
                     let input: ClipboardReleaseInput = parse_first_arg(args, false)?;
                     self.clipboard_release(input).await
+                }
+                "batch" => {
+                    let input: BatchInput = parse_first_arg(args, false)?;
+                    Ok(serde_json::to_value(self.batch(input).await?)?)
                 }
                 "start_audio_recording" => {
                     let input: StartAudioRecordingInput = parse_first_arg(args, true)?;
@@ -1728,6 +1733,22 @@ impl SkyService {
                     screenshots: state.screenshots.iter().map(MediaPayload::to_wire).collect(),
                 };
                 Ok(serde_json::to_value(wire)?)
+            }
+            "batch" => {
+                let mut results: Vec<BatchStepResult> = serde_json::from_value(value)?;
+                for step in &mut results {
+                    if step.ok
+                        && matches!(
+                            step.command.as_str(),
+                            "get_screenshot" | "get_window_state" | "stop_audio_recording"
+                        )
+                    {
+                        let stripped =
+                            self.strip_wire_media(&step.command, step.output.clone())?;
+                        step.output = stripped;
+                    }
+                }
+                Ok(serde_json::to_value(results)?)
             }
             _ => Ok(value),
         }

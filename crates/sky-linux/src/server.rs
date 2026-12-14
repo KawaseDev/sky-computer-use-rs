@@ -3,7 +3,9 @@ use std::io::{BufRead, Write};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use sky_protocol::{ServerRequest, ServerResponse, normalize_window_target};
+use sky_protocol::{
+    BatchInput, BatchStepResult, ServerRequest, ServerResponse, normalize_window_target,
+};
 
 use crate::DesktopClient;
 
@@ -105,6 +107,72 @@ pub fn dispatch_command(
         "clipboard_release" => {
             client.clipboard_release(parse_input(input)?)?;
             Ok(Value::Null)
+        }
+        "batch" => {
+            let batch: BatchInput = parse_input(input)?;
+            let mut results = Vec::with_capacity(batch.steps.len());
+            for (index, step) in batch.steps.into_iter().enumerate() {
+                if step.command == "batch" || step.command == "server" {
+                    let msg = format!("{} command cannot be nested in batch", step.command);
+                    results.push(BatchStepResult {
+                        index,
+                        command: step.command,
+                        ok: false,
+                        output: Value::Null,
+                        error: Some(msg),
+                    });
+                    if batch.stop_on_error {
+                        break;
+                    }
+                    continue;
+                }
+                let step_res = if step.command == "sleep" {
+                    let ms = step
+                        .input
+                        .get("ms")
+                        .and_then(Value::as_u64)
+                        .or(step.delay_ms)
+                        .unwrap_or(0)
+                        .min(30_000);
+                    if ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                    }
+                    Ok(Value::Null)
+                } else {
+                    dispatch_command(client, &step.command, step.input)
+                };
+
+                match step_res {
+                    Ok(output) => {
+                        if step.command != "sleep"
+                            && let Some(delay) = step.delay_ms
+                            && delay > 0
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(delay.min(30_000)));
+                        }
+                        results.push(BatchStepResult {
+                            index,
+                            command: step.command,
+                            ok: true,
+                            output,
+                            error: None,
+                        });
+                    }
+                    Err(err) => {
+                        results.push(BatchStepResult {
+                            index,
+                            command: step.command,
+                            ok: false,
+                            output: Value::Null,
+                            error: Some(format_error(&err)),
+                        });
+                        if batch.stop_on_error {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(serde_json::to_value(results)?)
         }
         other => bail!("unknown command: {other}"),
     }
@@ -315,5 +383,48 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(format!("{err:#}"), "action name must not be empty");
+    }
+
+    #[test]
+    fn batch_executes_multiple_steps_and_handles_sleep_and_errors() {
+        let mut client = MockClient {
+            fail_conn: false,
+            last_activated: None,
+        };
+        let out = dispatch_command(
+            &mut client,
+            "batch",
+            serde_json::json!({
+                "steps": [
+                    { "command": "activate_window", "input": { "window": { "id": 77 } } },
+                    { "command": "sleep", "input": { "ms": 1 } },
+                    { "command": "type_characters", "input": { "text": "abc" } }
+                ]
+            }),
+        )
+        .unwrap();
+        let results: Vec<BatchStepResult> = serde_json::from_value(out).unwrap();
+        assert_eq!(results.len(), 3);
+        assert!(results.iter().all(|r| r.ok));
+        assert_eq!(client.last_activated, Some(77));
+        assert_eq!(results[2].output, serde_json::json!(3));
+
+        // Nested batch is rejected and stop_on_error stops execution
+        let err_out = dispatch_command(
+            &mut client,
+            "batch",
+            serde_json::json!({
+                "steps": [
+                    { "command": "batch", "input": { "steps": [] } },
+                    { "command": "activate_window", "input": { "window": { "id": 88 } } }
+                ],
+                "stop_on_error": true
+            }),
+        )
+        .unwrap();
+        let err_results: Vec<BatchStepResult> = serde_json::from_value(err_out).unwrap();
+        assert_eq!(err_results.len(), 1);
+        assert!(!err_results[0].ok);
+        assert_eq!(client.last_activated, Some(77));
     }
 }
