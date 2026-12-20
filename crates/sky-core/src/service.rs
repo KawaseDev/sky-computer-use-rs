@@ -462,6 +462,29 @@ async fn hydrate_audio_media_payload(value: Value) -> Result<Value, SkyError> {
     Ok(value)
 }
 
+async fn hydrate_mac_skyshot_screenshot(mut value: Value) -> Result<Value, SkyError> {
+    let Some(shot) = value.get_mut("screenshot").and_then(Value::as_object_mut) else {
+        return Ok(value);
+    };
+    if shot.get("filepath").and_then(Value::as_str).is_some()
+        && shot.get("data_url").and_then(Value::as_str).is_some()
+    {
+        return Ok(value);
+    }
+    let Some(url) = shot.get("url").and_then(Value::as_str).map(ToOwned::to_owned) else {
+        return Ok(value);
+    };
+    if !url.starts_with("file://") {
+        return Ok(value);
+    }
+    let filepath = decode_file_url_path(&url)?;
+    let bytes = tokio::fs::read(&filepath).await?;
+    let media = MediaPayload::from_bytes(filepath, bytes, "image/png");
+    shot.insert("filepath".to_string(), Value::String(media.filepath));
+    shot.insert("data_url".to_string(), Value::String(media.data_url));
+    Ok(value)
+}
+
 impl SkyRuntimeBackend for MacSkyBackend {
     fn target(&self) -> SkyTarget {
         SkyTarget::Mac
@@ -506,9 +529,20 @@ impl SkyRuntimeBackend for MacSkyBackend {
                             if let Some(diff) = obj
                                 .get("disableDiff")
                                 .or_else(|| obj.get("disable_diff"))
+                                .or_else(|| obj.get("disableDiffing"))
                                 .and_then(Value::as_bool)
                             {
                                 map.insert("disableDiff".to_string(), Value::Bool(diff));
+                            }
+                            if let Some(include_shot) = obj
+                                .get("includeScreenshot")
+                                .or_else(|| obj.get("include_screenshot"))
+                                .and_then(Value::as_bool)
+                            {
+                                map.insert(
+                                    "includeScreenshot".to_string(),
+                                    Value::Bool(include_shot),
+                                );
                             }
                             Value::Object(map)
                         }
@@ -518,9 +552,11 @@ impl SkyRuntimeBackend for MacSkyBackend {
                             ));
                         }
                     };
-                    self.transport
+                    let raw = self
+                        .transport
                         .request(MAC_IPC_APP_GET_SKYSHOT_REQUEST, params)
-                        .await
+                        .await?;
+                    hydrate_mac_skyshot_screenshot(raw).await
                 }
                 "click" => {
                     let obj = mac_first_arg_obj(args)?;
@@ -556,22 +592,51 @@ impl SkyRuntimeBackend for MacSkyBackend {
                 "drag" => {
                     let obj = mac_first_arg_obj(args)?;
                     let app = mac_require_app(&obj)?;
-                    let from_x = mac_parse_finite_f64(
-                        obj.get("from_x").or_else(|| obj.get("fromX")),
-                        "from_x",
-                    )?;
-                    let from_y = mac_parse_finite_f64(
-                        obj.get("from_y").or_else(|| obj.get("fromY")),
-                        "from_y",
-                    )?;
-                    let to_x = mac_parse_finite_f64(
-                        obj.get("to_x").or_else(|| obj.get("toX")),
-                        "to_x",
-                    )?;
-                    let to_y = mac_parse_finite_f64(
-                        obj.get("to_y").or_else(|| obj.get("toY")),
-                        "to_y",
-                    )?;
+                    let (from_x, from_y, to_x, to_y) =
+                        if let (Some(from_arr), Some(to_arr)) = (
+                            obj.get("from").and_then(Value::as_array),
+                            obj.get("to").and_then(Value::as_array),
+                        ) {
+                            (
+                                mac_parse_finite_f64(from_arr.first(), "from[0]")?,
+                                mac_parse_finite_f64(from_arr.get(1), "from[1]")?,
+                                mac_parse_finite_f64(to_arr.first(), "to[0]")?,
+                                mac_parse_finite_f64(to_arr.get(1), "to[1]")?,
+                            )
+                        } else if let Some(path) = obj.get("path").and_then(Value::as_array) {
+                            if path.len() < 2 {
+                                return Err(SkyError::Validation(
+                                    "drag path must contain at least 2 points".to_string(),
+                                ));
+                            }
+                            let first = path.first().and_then(Value::as_object);
+                            let last = path.last().and_then(Value::as_object);
+                            (
+                                mac_parse_finite_f64(first.and_then(|p| p.get("x")), "path[0].x")?,
+                                mac_parse_finite_f64(first.and_then(|p| p.get("y")), "path[0].y")?,
+                                mac_parse_finite_f64(last.and_then(|p| p.get("x")), "path[last].x")?,
+                                mac_parse_finite_f64(last.and_then(|p| p.get("y")), "path[last].y")?,
+                            )
+                        } else {
+                            (
+                                mac_parse_finite_f64(
+                                    obj.get("from_x").or_else(|| obj.get("fromX")),
+                                    "from_x",
+                                )?,
+                                mac_parse_finite_f64(
+                                    obj.get("from_y").or_else(|| obj.get("fromY")),
+                                    "from_y",
+                                )?,
+                                mac_parse_finite_f64(
+                                    obj.get("to_x").or_else(|| obj.get("toX")),
+                                    "to_x",
+                                )?,
+                                mac_parse_finite_f64(
+                                    obj.get("to_y").or_else(|| obj.get("toY")),
+                                    "to_y",
+                                )?,
+                            )
+                        };
                     self.transport
                         .request(
                             MAC_IPC_APP_PERFORM_ACTION_REQUEST,

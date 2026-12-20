@@ -112,6 +112,106 @@ pub trait MacBackend: Send + Sync + 'static {
     fn is_screen_locked(&self) -> bool;
 }
 
+/// Strip invisible directional/BOM characters and surrounding whitespace from macOS app names
+/// (e.g. WhatsApp reports `\u{200e}WhatsApp` in LaunchServices).
+fn clean_app_display_name(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+            )
+        })
+        .trim()
+        .to_string()
+}
+
+/// Parse `lsappinfo list` output into regular foreground macOS applications.
+pub fn parse_lsappinfo_list(
+    raw: &str,
+    window_counts: &HashMap<i32, usize>,
+) -> Vec<RunningAppInfo> {
+    struct Entry {
+        name: String,
+        bundle_id: String,
+        pid: Option<i32>,
+        active: bool,
+        is_foreground: bool,
+    }
+
+    fn flush(entry: Option<Entry>, window_counts: &HashMap<i32, usize>, out: &mut Vec<RunningAppInfo>) {
+        if let Some(e) = entry {
+            if e.is_foreground {
+                if let Some(pid) = e.pid.filter(|&p| p > 0) {
+                    out.push(RunningAppInfo {
+                        name: e.name,
+                        bundle_id: e.bundle_id,
+                        pid,
+                        active: e.active,
+                        window_count: window_counts.get(&pid).copied().unwrap_or(0),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut apps = Vec::new();
+    let mut current: Option<Entry> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim_start();
+        if let Some(idx_end) = trimmed.find(") \"") {
+            if !trimmed[..idx_end].is_empty()
+                && trimmed[..idx_end].bytes().all(|b| b.is_ascii_digit())
+            {
+                flush(current.take(), window_counts, &mut apps);
+                let after_open = &trimmed[idx_end + 3..];
+                if let Some(close_quote) = after_open.find("\" ASN:") {
+                    let name = clean_app_display_name(&after_open[..close_quote]);
+                    let active = after_open[close_quote..].contains("(in front)");
+                    current = Some(Entry {
+                        name,
+                        bundle_id: String::new(),
+                        pid: None,
+                        active,
+                        is_foreground: false,
+                    });
+                    continue;
+                }
+            }
+        }
+
+        let Some(entry) = current.as_mut() else {
+            continue;
+        };
+
+        if let Some(rest) = trimmed.strip_prefix("bundleID=") {
+            let val = rest.trim();
+            if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                entry.bundle_id = inner.to_string();
+            }
+        } else if trimmed.starts_with("pid =") || trimmed.starts_with("pid=") {
+            let after_eq = trimmed
+                .split_once('=')
+                .map(|(_, rhs)| rhs.trim())
+                .unwrap_or("");
+            if let Some(pid_token) = after_eq.split_whitespace().next() {
+                if let Ok(pid) = pid_token.parse::<i32>() {
+                    entry.pid = Some(pid);
+                }
+            }
+            if trimmed.contains(r#"type="Foreground""#) {
+                entry.is_foreground = true;
+            }
+        } else if trimmed.contains(r#"type="Foreground""#) {
+            entry.is_foreground = true;
+        }
+    }
+
+    flush(current.take(), window_counts, &mut apps);
+    apps
+}
+
 // ---------------------------------------------------------------------------
 // Native macOS Backend (`#[cfg(target_os = "macos")]` FFI + non-macOS stub)
 // ---------------------------------------------------------------------------
@@ -130,6 +230,7 @@ impl NativeMacBackend {
 
 #[cfg(target_os = "macos")]
 mod macos_ffi {
+    use std::collections::HashMap;
     use std::ffi::{c_char, c_void};
     use std::io::Write;
     use std::process::{Command, Stdio};
@@ -138,10 +239,12 @@ mod macos_ffi {
 
     use sky_protocol::{Direction, PasteFormat};
 
-    use crate::ax_tree::MacUiElement;
+    use crate::ax_tree::{ElementFrame, MacUiElement};
     use crate::ipc::{AppModifyOperation, MacIpcError, MacServerErrorCode, TextSelectionMode};
     use crate::keys::{CG_EVENT_FLAG_MASK_COMMAND, ParsedKeyChord, vk};
-    use crate::macos_native::{CapturedScreenshot, MacBackend, NativeMacBackend, RunningAppInfo};
+    use crate::macos_native::{
+        CapturedScreenshot, MacBackend, NativeMacBackend, RunningAppInfo, parse_lsappinfo_list,
+    };
 
     type CFIndex = isize;
     type CFTypeID = usize;
@@ -161,6 +264,9 @@ mod macos_ffi {
 
     const K_AX_ERROR_SUCCESS: AXError = 0;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_SINT32_TYPE: i32 = 3;
+    const K_AX_VALUE_TYPE_CG_POINT: u32 = 1;
+    const K_AX_VALUE_TYPE_CG_SIZE: u32 = 2;
     const K_CG_HID_EVENT_TAP: CGEventTapLocation = 0;
     const K_CG_SCROLL_EVENT_UNIT_PIXEL: CGScrollEventUnit = 0;
     const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
@@ -182,10 +288,17 @@ mod macos_ffi {
     const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
 
     #[repr(C)]
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Debug, Clone, Copy, Default)]
     struct CGPoint {
         x: f64,
         y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Default)]
+    struct CGSize {
+        width: f64,
+        height: f64,
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -197,7 +310,12 @@ mod macos_ffi {
         fn CFStringGetTypeID() -> CFTypeID;
         fn CFArrayGetTypeID() -> CFTypeID;
         fn CFBooleanGetTypeID() -> CFTypeID;
+        fn CFDictionaryGetTypeID() -> CFTypeID;
+        fn CFNumberGetTypeID() -> CFTypeID;
+        fn CFURLGetTypeID() -> CFTypeID;
         fn CFBooleanGetValue(boolean: CFTypeRef) -> bool;
+        fn CFNumberGetValue(number: CFTypeRef, the_type: i32, value_ptr: *mut c_void) -> bool;
+        fn CFURLGetString(an_url: CFTypeRef) -> CFStringRef;
         fn CFStringCreateWithBytes(
             alloc: CFTypeRef,
             bytes: *const u8,
@@ -244,6 +362,11 @@ mod macos_ffi {
             element: AXUIElementRef,
             action: CFStringRef,
         ) -> AXError;
+        fn AXValueGetValue(
+            value: CFTypeRef,
+            the_type: u32,
+            value_ptr: *mut c_void,
+        ) -> bool;
     }
 
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -349,7 +472,115 @@ mod macos_ffi {
             return None;
         }
         let owned = CfOwned::from_raw(out)?;
-        cf_string_to_rust(owned.as_ptr())
+        if let Some(s) = cf_string_to_rust(owned.as_ptr()) {
+            return Some(s);
+        }
+        unsafe {
+            if CFGetTypeID(owned.as_ptr()) == CFURLGetTypeID() {
+                let url_str = CFURLGetString(owned.as_ptr());
+                return cf_string_to_rust(url_str);
+            }
+        }
+        None
+    }
+
+    fn copy_ax_frame(el: AXUIElementRef) -> Option<ElementFrame> {
+        let pos_attr = make_cf_string("AXPosition")?;
+        let size_attr = make_cf_string("AXSize")?;
+
+        let mut pos_ref: CFTypeRef = ptr::null();
+        let mut size_ref: CFTypeRef = ptr::null();
+        let err_pos = unsafe { AXUIElementCopyAttributeValue(el, pos_attr.as_ptr(), &mut pos_ref) };
+        let err_size =
+            unsafe { AXUIElementCopyAttributeValue(el, size_attr.as_ptr(), &mut size_ref) };
+        if err_pos != K_AX_ERROR_SUCCESS || err_size != K_AX_ERROR_SUCCESS {
+            let _ = CfOwned::from_raw(pos_ref);
+            let _ = CfOwned::from_raw(size_ref);
+            return None;
+        }
+        let pos_owned = CfOwned::from_raw(pos_ref)?;
+        let size_owned = CfOwned::from_raw(size_ref)?;
+
+        let mut pos = CGPoint::default();
+        let mut size = CGSize::default();
+        let ok_pos = unsafe {
+            AXValueGetValue(
+                pos_owned.as_ptr(),
+                K_AX_VALUE_TYPE_CG_POINT,
+                (&mut pos as *mut CGPoint).cast::<c_void>(),
+            )
+        };
+        let ok_size = unsafe {
+            AXValueGetValue(
+                size_owned.as_ptr(),
+                K_AX_VALUE_TYPE_CG_SIZE,
+                (&mut size as *mut CGSize).cast::<c_void>(),
+            )
+        };
+        if ok_pos && ok_size && pos.x.is_finite() && pos.y.is_finite() && size.width.is_finite() && size.height.is_finite() {
+            Some(ElementFrame::new(pos.x, pos.y, size.width, size.height))
+        } else {
+            None
+        }
+    }
+
+    fn collect_on_screen_window_counts() -> HashMap<i32, usize> {
+        let mut counts: HashMap<i32, usize> = HashMap::new();
+        let win_list = unsafe {
+            CGWindowListCopyWindowInfo(
+                K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY
+                    | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+                0,
+            )
+        };
+        let Some(owned) = CfOwned::from_raw(win_list) else {
+            return counts;
+        };
+        let Some(pid_key) = make_cf_string("kCGWindowOwnerPID") else {
+            return counts;
+        };
+        let Some(layer_key) = make_cf_string("kCGWindowLayer") else {
+            return counts;
+        };
+        unsafe {
+            if CFGetTypeID(owned.as_ptr()) != CFArrayGetTypeID() {
+                return counts;
+            }
+            let n = CFArrayGetCount(owned.as_ptr());
+            for i in 0..n {
+                let item = CFArrayGetValueAtIndex(owned.as_ptr(), i);
+                if item.is_null() || CFGetTypeID(item) != CFDictionaryGetTypeID() {
+                    continue;
+                }
+                let layer_val = CFDictionaryGetValue(item, layer_key.as_ptr());
+                let mut layer: i32 = 0;
+                if !layer_val.is_null()
+                    && CFGetTypeID(layer_val) == CFNumberGetTypeID()
+                    && CFNumberGetValue(
+                        layer_val,
+                        K_CF_NUMBER_SINT32_TYPE,
+                        (&mut layer as *mut i32).cast::<c_void>(),
+                    )
+                    && layer != 0
+                {
+                    continue;
+                }
+                let pid_val = CFDictionaryGetValue(item, pid_key.as_ptr());
+                let mut pid: i32 = 0;
+                if !pid_val.is_null()
+                    && CFGetTypeID(pid_val) == CFNumberGetTypeID()
+                    && CFNumberGetValue(
+                        pid_val,
+                        K_CF_NUMBER_SINT32_TYPE,
+                        (&mut pid as *mut i32).cast::<c_void>(),
+                    )
+                    && pid > 0
+                {
+                    *counts.entry(pid).or_insert(0) += 1;
+                }
+            }
+        }
+        counts
     }
 
     fn copy_ax_bool(el: AXUIElementRef, attr: &str) -> Option<bool> {
@@ -401,9 +632,14 @@ mod macos_ffi {
         }
     }
 
-    fn snapshot_ax_element(el: AXUIElementRef, depth: usize, max_depth: usize) -> MacUiElement {
+    fn snapshot_ax_element(
+        el: AXUIElementRef,
+        depth: usize,
+        max_depth: usize,
+        remaining_nodes: &mut usize,
+    ) -> MacUiElement {
         let role = copy_ax_string(el, "AXRole").unwrap_or_else(|| "AXUnknown".to_string());
-        let mut node = MacUiElement::new(role);
+        let mut node = MacUiElement::new(role.clone());
         node.subrole = copy_ax_string(el, "AXSubrole");
         node.title = copy_ax_string(el, "AXTitle");
         node.description = copy_ax_string(el, "AXDescription");
@@ -412,6 +648,7 @@ mod macos_ffi {
         node.help = copy_ax_string(el, "AXHelp");
         node.url = copy_ax_string(el, "AXURL");
         node.ax_identifier = copy_ax_string(el, "AXIdentifier");
+        node.frame = copy_ax_frame(el);
         node.enabled = copy_ax_bool(el, "AXEnabled").unwrap_or(true);
         node.focused = copy_ax_bool(el, "AXFocused").unwrap_or(false);
         node.selected = copy_ax_bool(el, "AXSelected").unwrap_or(false);
@@ -424,8 +661,22 @@ mod macos_ffi {
         }
         node.actions = copy_ax_actions(el);
 
-        if depth < max_depth {
-            if let Some(children_attr) = make_cf_string("AXChildren") {
+        let effective_max_depth = if role == "AXMenuBar" {
+            max_depth.min(depth + 2)
+        } else {
+            max_depth
+        };
+
+        if depth < effective_max_depth && *remaining_nodes > 0 {
+            // For AXApplication root, snapshot AXWindows first so application windows
+            // are always captured before large menu bars consume the node budget.
+            let attr_name = if depth == 0 && role == "AXApplication" {
+                "AXWindows"
+            } else {
+                "AXChildren"
+            };
+            let mut visited_any = false;
+            if let Some(children_attr) = make_cf_string(attr_name) {
                 let mut out: CFTypeRef = ptr::null();
                 let err = unsafe {
                     AXUIElementCopyAttributeValue(el, children_attr.as_ptr(), &mut out)
@@ -436,13 +687,51 @@ mod macos_ffi {
                             if CFGetTypeID(owned.as_ptr()) == CFArrayGetTypeID() {
                                 let count = CFArrayGetCount(owned.as_ptr()).min(256);
                                 for i in 0..count {
+                                    if *remaining_nodes == 0 {
+                                        break;
+                                    }
                                     let child = CFArrayGetValueAtIndex(owned.as_ptr(), i);
                                     if !child.is_null() {
+                                        *remaining_nodes -= 1;
+                                        visited_any = true;
                                         node.children.push(snapshot_ax_element(
                                             child,
                                             depth + 1,
-                                            max_depth,
+                                            effective_max_depth,
+                                            remaining_nodes,
                                         ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !visited_any && attr_name == "AXWindows" {
+                if let Some(children_attr) = make_cf_string("AXChildren") {
+                    let mut out: CFTypeRef = ptr::null();
+                    let err = unsafe {
+                        AXUIElementCopyAttributeValue(el, children_attr.as_ptr(), &mut out)
+                    };
+                    if err == K_AX_ERROR_SUCCESS {
+                        if let Some(owned) = CfOwned::from_raw(out) {
+                            unsafe {
+                                if CFGetTypeID(owned.as_ptr()) == CFArrayGetTypeID() {
+                                    let count = CFArrayGetCount(owned.as_ptr()).min(256);
+                                    for i in 0..count {
+                                        if *remaining_nodes == 0 {
+                                            break;
+                                        }
+                                        let child = CFArrayGetValueAtIndex(owned.as_ptr(), i);
+                                        if !child.is_null() {
+                                            *remaining_nodes -= 1;
+                                            node.children.push(snapshot_ax_element(
+                                                child,
+                                                depth + 1,
+                                                effective_max_depth,
+                                                remaining_nodes,
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -477,27 +766,38 @@ mod macos_ffi {
 
     impl MacBackend for NativeMacBackend {
         fn list_running_apps(&self) -> Result<Vec<RunningAppInfo>, MacIpcError> {
-            // Query visible windows via CGWindowListCopyWindowInfo to verify WindowServer access,
-            // and enumerate GUI apps via osascript/NSWorkspace bridge.
-            let win_list = unsafe {
-                CGWindowListCopyWindowInfo(
-                    K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY
-                        | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
-                    0,
-                )
-            };
-            let _win_guard = CfOwned::from_raw(win_list);
+            let window_counts = collect_on_screen_window_counts();
 
+            // Prefer `lsappinfo list`: fast, native LaunchServices query requiring no
+            // System Events Automation TCC permission.
+            if let Ok(output) = Command::new("lsappinfo").arg("list").output() {
+                if output.status.success() {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let apps = parse_lsappinfo_list(&stdout, &window_counts);
+                    if !apps.is_empty() {
+                        return Ok(apps);
+                    }
+                }
+            }
+
+            // Fallback to System Events AppleScript (avoid `outLines`, which AppleScript
+            // resolves as System Events' plural `outline` UI element class).
             let output = Command::new("osascript")
                 .args([
                     "-e",
                     r#"tell application "System Events"
-                        set outLines to {}
+                        set appRows to {}
                         repeat with p in (every application process whose background only is false)
-                            set end of outLines to (name of p) & tab & (bundle identifier of p) & tab & (unix id of p) & tab & (frontmost of p)
+                            try
+                                set bid to bundle identifier of p
+                                if bid is missing value then set bid to ""
+                            on error
+                                set bid to ""
+                            end try
+                            set end of appRows to (name of p) & tab & bid & tab & (unix id of p) & tab & (frontmost of p)
                         end repeat
                         set AppleScript's text item delimiters to linefeed
-                        return outLines as text
+                        return appRows as text
                     end tell"#,
                 ])
                 .output()
@@ -507,6 +807,14 @@ mod macos_ffi {
                         format!("Failed enumerating macOS running apps: {err}"),
                     )
                 })?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(MacIpcError::new(
+                    MacServerErrorCode::PermissionsNotGranted,
+                    format!("Failed enumerating macOS running apps via System Events: {stderr}"),
+                ));
+            }
 
             let stdout = String::from_utf8_lossy(&output.stdout);
             let mut apps = Vec::new();
@@ -519,7 +827,7 @@ mod macos_ffi {
                             bundle_id: cols[1].trim().to_string(),
                             pid,
                             active: cols[3].trim().eq_ignore_ascii_case("true"),
-                            window_count: 1,
+                            window_count: window_counts.get(&pid).copied().unwrap_or(0),
                         });
                     }
                 }
@@ -528,10 +836,17 @@ mod macos_ffi {
         }
 
         fn activate_app(&self, app: &RunningAppInfo) -> Result<(), MacIpcError> {
-            let script = format!(
-                r#"tell application id "{}" to activate"#,
-                app.bundle_id.replace('"', "\\\"")
-            );
+            let script = if !app.bundle_id.trim().is_empty() {
+                format!(
+                    r#"tell application id "{}" to activate"#,
+                    app.bundle_id.replace('"', "\\\"")
+                )
+            } else {
+                format!(
+                    r#"tell application "{}" to activate"#,
+                    app.name.replace('"', "\\\"")
+                )
+            };
             let status = Command::new("osascript")
                 .args(["-e", &script])
                 .status()
@@ -590,7 +905,8 @@ mod macos_ffi {
                 ));
             };
             enable_enhanced_accessibility(owned.as_ptr());
-            let mut tree = snapshot_ax_element(owned.as_ptr(), 0, 14);
+            let mut remaining_nodes = 2500usize;
+            let mut tree = snapshot_ax_element(owned.as_ptr(), 0, 14, &mut remaining_nodes);
             if tree.title.is_none() {
                 tree.title = Some(app.name.clone());
             }
@@ -1546,5 +1862,53 @@ impl MacBackend for MockMacBackend {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .screen_locked
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_lsappinfo_foreground_apps_and_cleans_bidi_marks() {
+        let sample = concat!(
+            " 1) \"loginwindow\" ASN:0x0-0x2002: \n",
+            "    bundleID=\"com.apple.loginwindow\"\n",
+            "    pid = 412 token=[sess=100020] type=\"UIElement\" flavor=3\n",
+            "13) \"Finder\" ASN:0x0-0x15015: \n",
+            "    bundleID=\"com.apple.finder\"\n",
+            "    pid = 661 token=[sess=100020] type=\"Foreground\" flavor=3\n",
+            "50) \"T3 Code (Nightly)\" ASN:0x0-0x48048: (in front) \n",
+            "    bundleID=\"com.t3tools.t3code\"\n",
+            "    pid = 1422 token=[sess=100020] type=\"Foreground\" flavor=3\n",
+            "57) \"\u{200e}WhatsApp\" ASN:0x0-0x62062: \n",
+            "    bundleID=\"net.whatsapp.WhatsApp\"\n",
+            "    pid = 2513 token=[sess=100020] type=\"Foreground\" flavor=3\n",
+            "60) \"NoBundle\" ASN:0x0-0x65065: \n",
+            "    bundleID=[ NULL ] \n",
+            "    pid = 3000 token=[sess=100020] type=\"BackgroundOnly\" flavor=3\n",
+        );
+        let mut counts = HashMap::new();
+        counts.insert(661, 2);
+        counts.insert(1422, 1);
+
+        let apps = parse_lsappinfo_list(sample, &counts);
+        assert_eq!(apps.len(), 3);
+        assert_eq!(apps[0].name, "Finder");
+        assert_eq!(apps[0].bundle_id, "com.apple.finder");
+        assert_eq!(apps[0].pid, 661);
+        assert!(!apps[0].active);
+        assert_eq!(apps[0].window_count, 2);
+
+        assert_eq!(apps[1].name, "T3 Code (Nightly)");
+        assert_eq!(apps[1].bundle_id, "com.t3tools.t3code");
+        assert_eq!(apps[1].pid, 1422);
+        assert!(apps[1].active);
+        assert_eq!(apps[1].window_count, 1);
+
+        assert_eq!(apps[2].name, "WhatsApp");
+        assert_eq!(apps[2].bundle_id, "net.whatsapp.WhatsApp");
+        assert_eq!(apps[2].pid, 2513);
+        assert_eq!(apps[2].window_count, 0);
     }
 }

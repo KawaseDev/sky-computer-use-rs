@@ -318,6 +318,7 @@ function hydrateWireMedia(item) {
   const commaIdx = dataUrl.indexOf(",");
   const b64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : "";
   return {
+    ...item,
     filepath: item.filepath,
     data_url: dataUrl,
     bytes: Uint8Array.from(Buffer.from(b64, "base64")),
@@ -355,6 +356,21 @@ export async function invoke(repl, request, target) {
       ...res,
       ax_tree: accessibility_tree(res.ax_tree, res.focused_modal),
       screenshots: Array.isArray(res.screenshots) ? res.screenshots.map(hydrateWireMedia) : [],
+    };
+  }
+  if (
+    request.type === "execute" &&
+    request.method === "get_app_state" &&
+    target === "mac" &&
+    res &&
+    typeof res === "object" &&
+    res.screenshot &&
+    typeof res.screenshot === "object" &&
+    typeof res.screenshot.data_url === "string"
+  ) {
+    res = {
+      ...res,
+      screenshot: hydrateWireMedia(res.screenshot),
     };
   }
   if (request.type === "execute" && request.method === "stop_audio_recording" && res) {
@@ -835,6 +851,277 @@ export function bind_linux_app(computer, initialWindow) {
   };
 }
 
+export function bind_mac_app(computer, appInfo) {
+  const appId =
+    typeof appInfo === "string"
+      ? appInfo
+      : String(appInfo?.bundleID || appInfo?.id || appInfo?.name || appInfo?.displayName || "");
+
+  async function fetchAppState({ includeScreenshot, disableDiff }) {
+    const req = { app: appId, includeScreenshot: Boolean(includeScreenshot) };
+    if (disableDiff !== undefined) {
+      req.disableDiff = Boolean(disableDiff);
+    }
+    return computer.get_app_state(req);
+  }
+
+  function buildClickReq(target, options) {
+    const req = { app: appId };
+    if (Array.isArray(target)) {
+      req.x = target[0];
+      req.y = target[1];
+    } else {
+      req.element_index = Number(target);
+    }
+    if (options?.mouseButton !== undefined) req.mouse_button = options.mouseButton;
+    if (options?.clickCount !== undefined) req.click_count = options.clickCount;
+    if (options?.key !== undefined) req.key = options.key;
+    if (options?.durationMs !== undefined) {
+      const durMs = Number(options.durationMs);
+      if (!Number.isFinite(durMs) || durMs < 0) {
+        throw new Error("durationMs must be a non-negative finite number.");
+      }
+      req.duration = durMs / 1000;
+    }
+    return req;
+  }
+
+  function buildScrollReq(target, direction, pagesOrOpts) {
+    const req = { app: appId, direction };
+    if (Array.isArray(target)) {
+      req.x = target[0];
+      req.y = target[1];
+    } else {
+      req.element_index = Number(target);
+    }
+    if (typeof pagesOrOpts === "number") {
+      req.pages = pagesOrOpts;
+    } else if (pagesOrOpts && typeof pagesOrOpts === "object") {
+      if (pagesOrOpts.pages !== undefined) req.pages = pagesOrOpts.pages;
+      else if (pagesOrOpts.pixels !== undefined) req.pages = Math.max(0.05, Number(pagesOrOpts.pixels) / 400);
+    }
+    return req;
+  }
+
+  const bound = {
+    id: appId,
+    displayName: typeof appInfo === "object" && appInfo ? (appInfo.displayName || appInfo.name || appId) : appId,
+    bundleID: typeof appInfo === "object" && appInfo ? (appInfo.bundleID || appInfo.id || appId) : appId,
+    async getAXState(options) {
+      const state = await fetchAppState({
+        includeScreenshot: false,
+        disableDiff: options?.disableDiffing ?? options?.disableDiff,
+      });
+      const text = String(state?.text ?? "");
+      emitText(text, options);
+      return text;
+    },
+    async getScreenshot(options) {
+      const state = await fetchAppState({ includeScreenshot: true });
+      const shot = state?.screenshot;
+      if (!shot || !(shot.bytes instanceof Uint8Array)) {
+        throw new Error(`Screenshot unavailable for app "${appId}".`);
+      }
+      await emitImage(shot.bytes, options);
+      return shot.bytes;
+    },
+    async getAXStateAndScreenshot(options) {
+      const state = await fetchAppState({
+        includeScreenshot: true,
+        disableDiff: options?.disableDiffing ?? options?.disableDiff,
+      });
+      const text = String(state?.text ?? "");
+      emitText(text, options);
+      const shot = state?.screenshot;
+      if (!shot || !(shot.bytes instanceof Uint8Array)) {
+        return { state: text };
+      }
+      await emitImage(shot.bytes, options);
+      return { state: text, screenshot: shot.bytes };
+    },
+    click(target, options) {
+      return computer.click(buildClickReq(target, options));
+    },
+    drag(from, to) {
+      return computer.drag({
+        app: appId,
+        from_x: from[0],
+        from_y: from[1],
+        to_x: to[0],
+        to_y: to[1],
+      });
+    },
+    scroll(target, direction, pagesOrOpts) {
+      return computer.scroll(buildScrollReq(target, direction, pagesOrOpts));
+    },
+    selectText(elementIndex, text, options) {
+      const req = {
+        app: appId,
+        element_index: Number(elementIndex),
+        text: String(text),
+      };
+      if (options?.prefix !== undefined) req.prefix = options.prefix;
+      if (options?.suffix !== undefined) req.suffix = options.suffix;
+      if (options?.selectionType !== undefined) req.selection_type = options.selectionType;
+      return computer.select_text(req);
+    },
+    setValue(elementIndex, value) {
+      return computer.set_value({
+        app: appId,
+        element_index: Number(elementIndex),
+        value: String(value),
+      });
+    },
+    paste(text, optionsOrFormat) {
+      const format =
+        typeof optionsOrFormat === "string"
+          ? optionsOrFormat
+          : (optionsOrFormat?.format ?? "text");
+      return computer.paste({ app: appId, text: String(text), format });
+    },
+    pressKey(key, options) {
+      const req = { app: appId, key: String(key) };
+      if (options?.durationMs !== undefined) {
+        const durMs = Number(options.durationMs);
+        if (!Number.isFinite(durMs) || durMs < 0) {
+          throw new Error("durationMs must be a non-negative finite number.");
+        }
+        req.duration = durMs / 1000;
+      }
+      return computer.press_key(req);
+    },
+    typeText(text) {
+      return computer.type_text({ app: appId, text: String(text) });
+    },
+    performSecondaryAction(elementIndex, action) {
+      return computer.perform_secondary_action({
+        app: appId,
+        element_index: Number(elementIndex),
+        action: String(action),
+      });
+    },
+    async batch(actions, options = {}) {
+      if (!Array.isArray(actions)) {
+        throw new Error("app.batch(actions) expects an array of action objects.");
+      }
+      const stopOnError = options?.stopOnError !== false;
+      const emit = options?.emit;
+      const results = [];
+      const sleepMs = (ms) => new Promise((r) => setTimeout(r, Math.max(0, Number(ms) || 0)));
+
+      for (let i = 0; i < actions.length; i++) {
+        const act = actions[i];
+        let command = "unknown";
+        try {
+          if (!act || typeof act !== "object") {
+            throw new Error("Each app.batch step must be an object.");
+          }
+          const delayMs = act.delayMs ?? act.delay_ms;
+          let output = null;
+          if (act.sleep !== undefined || act.sleepMs !== undefined || act.wait !== undefined) {
+            command = "sleep";
+            await sleepMs(act.sleep ?? act.sleepMs ?? act.wait);
+          } else if (act.click !== undefined) {
+            command = "click";
+            const c =
+              Array.isArray(act.click) || typeof act.click === "number" || typeof act.click === "string"
+                ? { target: act.click }
+                : act.click;
+            const target =
+              c.target !== undefined
+                ? c.target
+                : c.x !== undefined && c.y !== undefined
+                  ? [c.x, c.y]
+                  : (c.element ?? c.elementId ?? c.elementIndex);
+            output = await bound.click(target, c);
+          } else if (act.drag !== undefined) {
+            command = "drag";
+            const from = Array.isArray(act.drag) ? act.drag[0] : act.drag.from;
+            const to = Array.isArray(act.drag) ? act.drag[act.drag.length - 1] : act.drag.to;
+            output = await bound.drag(
+              Array.isArray(from) ? from : [from.x, from.y],
+              Array.isArray(to) ? to : [to.x, to.y],
+            );
+          } else if (act.scroll !== undefined) {
+            command = "scroll";
+            const s = act.scroll;
+            const target =
+              s.target !== undefined
+                ? s.target
+                : s.x !== undefined && s.y !== undefined
+                  ? [s.x, s.y]
+                  : (s.element ?? s.elementId ?? s.elementIndex);
+            output = await bound.scroll(target, s.direction, s.pages ?? s);
+          } else if (act.pressKey !== undefined) {
+            command = "press_key";
+            const pk = typeof act.pressKey === "string" ? { key: act.pressKey } : act.pressKey;
+            output = await bound.pressKey(pk.key, pk);
+          } else if (act.typeText !== undefined) {
+            command = "type_text";
+            const tt = typeof act.typeText === "string" ? { text: act.typeText } : act.typeText;
+            output = await bound.typeText(tt.text);
+          } else if (act.paste !== undefined) {
+            command = "paste";
+            const p = typeof act.paste === "string" ? { text: act.paste } : act.paste;
+            output = await bound.paste(p.text, p);
+          } else if (act.setValue !== undefined) {
+            command = "set_value";
+            output = await bound.setValue(act.setValue.element ?? act.setValue.elementIndex, act.setValue.value);
+          } else if (act.selectText !== undefined) {
+            command = "select_text";
+            output = await bound.selectText(
+              act.selectText.element ?? act.selectText.elementIndex,
+              act.selectText.text,
+              act.selectText,
+            );
+          } else if (act.secondaryAction !== undefined) {
+            command = "perform_secondary_action";
+            output = await bound.performSecondaryAction(
+              act.secondaryAction.element ?? act.secondaryAction.elementId ?? act.secondaryAction.elementIndex,
+              act.secondaryAction.action,
+            );
+          } else if (act.axAndScreenshot) {
+            command = "get_app_state";
+            output = await bound.getAXStateAndScreenshot({ emit });
+          } else if (act.screenshot) {
+            command = "get_app_state";
+            output = await bound.getScreenshot({ emit });
+          } else if (act.ax) {
+            command = "get_app_state";
+            output = await bound.getAXState({ emit });
+          } else {
+            throw new Error(`Unsupported app.batch action keys: ${Object.keys(act).join(", ")}`);
+          }
+          if (delayMs != null && Number(delayMs) > 0) {
+            await sleepMs(delayMs);
+          }
+          results.push({ index: i, command, ok: true, output });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          results.push({ index: i, command, ok: false, error: msg });
+          if (stopOnError) {
+            throw new Error(`app.batch failed at step ${i} (${command}): ${msg}`);
+          }
+        }
+      }
+
+      if (options?.emitFinalScreenshot && options?.emitFinalAX) {
+        const output = await bound.getAXStateAndScreenshot({ emit });
+        results.push({ index: results.length, command: "get_app_state", ok: true, output });
+      } else if (options?.emitFinalScreenshot) {
+        const output = await bound.getScreenshot({ emit });
+        results.push({ index: results.length, command: "get_app_state", ok: true, output });
+      } else if (options?.emitFinalAX) {
+        const output = await bound.getAXState({ emit });
+        results.push({ index: results.length, command: "get_app_state", ok: true, output });
+      }
+      return results;
+    },
+  };
+
+  return bound;
+}
+
 function parseWindowId(target, platform) {
   if (
     typeof target !== "object" ||
@@ -848,25 +1135,78 @@ function parseWindowId(target, platform) {
   return target.windowId;
 }
 
-const DOCS_TEXT = [
-  "globalThis.cua (@oai/sky RPC surface):",
-  "  - await cua.getState(options?): inspect apps and browsers",
-  "  - await cua.listApps(options?): list desktop apps and windows",
-  "  - await cua.listWindows(options?): list desktop windows",
-  "  - await cua.waitForWindow(matcher, { timeoutMs?, intervalMs? }?): wait for a window matching string/regex/predicate",
-  "  - await cua.sleep(ms): pause for ms milliseconds",
-  "  - await cua.getApp({ windowId } | appName): bind a Linux app handle (getAXState, getScreenshot, getAXStateAndScreenshot, click, drag, scroll, paste, pressKey, typeCharacters, typeText, performSecondaryAction, batch)",
-  "  - await app.batch(actions, options?): run multiple window actions + sleeps + screenshot/AX in ONE native IPC roundtrip",
-  "  - await cua.batch(steps, options?): run multiple desktop-wide actions + sleeps + screenshot in ONE native IPC roundtrip",
-  "  - cua.rewriteDocumentation(): re-emit documentation",
-].join("\n");
+function normalizeMacApps(raw) {
+  const arr = Array.isArray(raw) ? raw : Array.isArray(raw?.apps) ? raw.apps : [];
+  return arr.map((app) => ({
+    id: app.bundleID || app.id || app.name,
+    displayName: app.name || app.displayName || app.bundleID || app.id,
+    name: app.name || app.displayName || app.bundleID || app.id,
+    bundleID: app.bundleID || app.id || "",
+    pid: app.pid,
+    active: Boolean(app.active),
+    isRunning: true,
+    windowCount: typeof app.windowCount === "number" ? app.windowCount : 0,
+    policyStatus: app.policyStatus,
+  }));
+}
+
+function resolveMacAppMatch(apps, rawQuery) {
+  const trimmed = String(rawQuery ?? "").trim();
+  if (!trimmed) return undefined;
+  const q = trimmed.toLowerCase();
+  const baseName = trimmed.endsWith(".app")
+    ? trimmed.slice(trimmed.lastIndexOf("/") + 1, -4).toLowerCase()
+    : null;
+
+  return (
+    apps.find((a) => String(a.bundleID ?? a.id ?? "").toLowerCase() === q) ??
+    apps.find((a) => String(a.displayName ?? a.name ?? "").toLowerCase() === q) ??
+    (baseName
+      ? apps.find((a) => String(a.displayName ?? a.name ?? "").toLowerCase() === baseName)
+      : undefined) ??
+    apps.find(
+      (a) =>
+        String(a.displayName ?? a.name ?? "").toLowerCase().includes(q) ||
+        String(a.bundleID ?? a.id ?? "").toLowerCase().includes(q),
+    )
+  );
+}
+
+function docsTextForTarget(target) {
+  if (target === "mac") {
+    return [
+      "globalThis.cua (@oai/sky macOS RPC surface):",
+      "  - await cua.getState(options?): inspect running apps and browsers",
+      "  - await cua.listApps(options?): list running macOS apps (displayName, bundleID, pid, active, windowCount)",
+      "  - await cua.listWindows(options?): list running macOS app window entries",
+      "  - await cua.waitForWindow(matcher, { timeoutMs?, intervalMs? }?): wait for a running app matching string/regex/predicate",
+      "  - await cua.sleep(ms): pause for ms milliseconds",
+      '  - await cua.getApp("App Name" | "com.bundle.id" | "/Applications/App.app"): bind a macOS app handle (getAXState, getScreenshot, getAXStateAndScreenshot, click, drag, scroll, selectText, setValue, paste, pressKey, typeText, performSecondaryAction, batch)',
+      "  - await app.batch(actions, options?): run multiple app actions + sleeps + screenshot/AX in one JS call",
+      "  - cua.rewriteDocumentation(): re-emit documentation",
+    ].join("\n");
+  }
+  return [
+    "globalThis.cua (@oai/sky RPC surface):",
+    "  - await cua.getState(options?): inspect apps and browsers",
+    "  - await cua.listApps(options?): list desktop apps and windows",
+    "  - await cua.listWindows(options?): list desktop windows",
+    "  - await cua.waitForWindow(matcher, { timeoutMs?, intervalMs? }?): wait for a window matching string/regex/predicate",
+    "  - await cua.sleep(ms): pause for ms milliseconds",
+    "  - await cua.getApp({ windowId } | appName): bind a desktop app handle (getAXState, getScreenshot, getAXStateAndScreenshot, click, drag, scroll, paste, pressKey, typeCharacters, typeText, performSecondaryAction, batch)",
+    "  - await app.batch(actions, options?): run multiple window actions + sleeps + screenshot/AX in ONE native IPC roundtrip",
+    "  - await cua.batch(steps, options?): run multiple desktop-wide actions + sleeps + screenshot in ONE native IPC roundtrip",
+    "  - cua.rewriteDocumentation(): re-emit documentation",
+  ].join("\n");
+}
 
 export async function create_tinysky_alt(options = {}) {
   const computer = options.computer === false ? undefined : await get_computer();
 
   function rewriteDocumentation() {
-    emitText(DOCS_TEXT);
-    return DOCS_TEXT;
+    const text = docsTextForTarget(computer?.target);
+    emitText(text);
+    return text;
   }
 
   async function listApps(emitOpts) {
@@ -879,13 +1219,30 @@ export async function create_tinysky_alt(options = {}) {
             isRunning: Array.isArray(app.windows) && app.windows.length > 0,
             windows: app.windows,
           }))
-        : raw;
+        : computer.target === "mac"
+          ? normalizeMacApps(raw)
+          : raw;
     emitText(mapped, emitOpts);
     return mapped;
   }
 
   async function listWindows(emitOpts) {
-    const wins = await computer.list_windows();
+    let wins;
+    if (typeof computer.list_windows === "function") {
+      wins = await computer.list_windows();
+    } else if (computer.target === "mac") {
+      const apps = await listApps({ emit: false });
+      wins = apps.map((a) => ({
+        id: a.pid,
+        app: a.displayName,
+        bundleID: a.bundleID,
+        title: a.displayName,
+        active: a.active,
+        windowCount: a.windowCount,
+      }));
+    } else {
+      throw new Error(`listWindows is unavailable on ${computer.target || "this platform"}.`);
+    }
     emitText(wins, emitOpts);
     return wins;
   }
@@ -917,16 +1274,21 @@ export async function create_tinysky_alt(options = {}) {
       const matches = (w) => {
         if (typeof matcher === "function") return Boolean(matcher(w));
         if (matcher instanceof RegExp) {
-          return matcher.test(String(w.title ?? "")) || matcher.test(String(w.app ?? ""));
+          return (
+            matcher.test(String(w.title ?? "")) ||
+            matcher.test(String(w.app ?? "")) ||
+            matcher.test(String(w.bundleID ?? ""))
+          );
         }
         const q = String(matcher ?? "").toLowerCase();
         return (
           String(w.app ?? "").toLowerCase().includes(q) ||
-          String(w.title ?? "").toLowerCase().includes(q)
+          String(w.title ?? "").toLowerCase().includes(q) ||
+          String(w.bundleID ?? "").toLowerCase().includes(q)
         );
       };
       while (true) {
-        const wins = await computer.list_windows();
+        const wins = await listWindows({ emit: false });
         const hit = wins.find(matches);
         if (hit) return hit;
         if (Date.now() >= deadline) {
@@ -938,6 +1300,43 @@ export async function create_tinysky_alt(options = {}) {
     api.batch = async function batch(actions, options = {}) {
       if (!Array.isArray(actions)) {
         throw new Error("cua.batch(actions) expects an array of step objects.");
+      }
+      if (typeof computer.batch !== "function") {
+        const stopOnError = options?.stopOnError !== false;
+        const results = [];
+        for (let i = 0; i < actions.length; i++) {
+          const act = actions[i];
+          let command = "unknown";
+          try {
+            if (!act || typeof act !== "object") {
+              throw new Error("Each cua.batch step must be an object.");
+            }
+            const delayMs = act.delayMs ?? act.delay_ms;
+            let output = null;
+            if (act.sleep !== undefined || act.sleepMs !== undefined || act.wait !== undefined) {
+              command = "sleep";
+              await api.sleep(act.sleep ?? act.sleepMs ?? act.wait);
+            } else if (act.command && typeof computer[act.command] === "function") {
+              command = act.command;
+              output = await computer[act.command](act.input ?? {});
+            } else {
+              throw new Error(
+                `cua.batch on ${computer.target || "this platform"} requires app.batch(...) or { command, input } / { sleep } steps.`,
+              );
+            }
+            if (delayMs != null && Number(delayMs) > 0) {
+              await api.sleep(delayMs);
+            }
+            results.push({ index: i, command, ok: true, output });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            results.push({ index: i, command, ok: false, error: msg });
+            if (stopOnError) {
+              throw new Error(`cua.batch failed at step ${i} (${command}): ${msg}`);
+            }
+          }
+        }
+        return results;
       }
       const stopOnError = options?.stopOnError !== false;
       const emit = options?.emit;
@@ -1011,6 +1410,24 @@ export async function create_tinysky_alt(options = {}) {
       return results;
     };
     api.getApp = async function getApp(target) {
+      if (computer.target === "mac") {
+        const query =
+          typeof target === "string"
+            ? target.trim()
+            : target && typeof target === "object"
+              ? String(target.app ?? target.bundleID ?? target.id ?? target.name ?? "").trim()
+              : "";
+        if (!query) {
+          throw new Error('macOS getApp requires an app name, bundle ID, or path (e.g. cua.getApp("Finder")).');
+        }
+        const apps = await listApps({ emit: false });
+        const matched = resolveMacAppMatch(apps, query);
+        const bound = bind_mac_app(computer, matched ?? query);
+        const ax = await bound.getAXState({ disableDiffing: true, emit: false });
+        emitText(ax);
+        return bound;
+      }
+
       let win;
       if (typeof target === "string" && target.trim().length > 0) {
         const q = target.trim().toLowerCase();
@@ -1065,7 +1482,7 @@ Reflect.set(globalThis, "cua", cua);
 export default cua;
 "#;
 
-const FALLBACK_CUA_INDEX_JS: &str = r#"export { bind_linux_app, create_tinysky_alt, cua } from "./tinyskyAlt.js";
+const FALLBACK_CUA_INDEX_JS: &str = r#"export { bind_linux_app, bind_mac_app, create_tinysky_alt, cua } from "./tinyskyAlt.js";
 export { get_computer } from "@oai/sky/repl";
 "#;
 

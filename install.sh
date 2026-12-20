@@ -246,6 +246,52 @@ mkdir -p "${AGENTS_SKILL_DIR}" "${GEMINI_SKILLS_DIR}"
 install -m 644 "${SKILL_SRC}" "${AGENTS_SKILL_DIR}/SKILL.md"
 ln -sfn "${AGENTS_SKILL_DIR}" "${GEMINI_SKILLS_DIR}/codex-sky"
 
+if [[ "${OS_KIND}" == "macos" ]]; then
+  LAUNCH_AGENTS_DIR="${HOME}/Library/LaunchAgents"
+  PLIST_PATH="${LAUNCH_AGENTS_DIR}/dev.kawase.sky-mac.plist"
+  LOG_DIR="${HOME}/Library/Logs/sky-mac"
+  RUN_DIR="${HOME}/.local/run"
+  mkdir -p "${LAUNCH_AGENTS_DIR}" "${LOG_DIR}" "${RUN_DIR}"
+  chmod 700 "${RUN_DIR}"
+  cat > "${PLIST_PATH}" << EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.kawase.sky-mac</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${BIN_DIR}/sky_mac</string>
+    <string>--socket</string>
+    <string>${RUN_DIR}/sky_mac.sock</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>SKY_CUA_SERVICE_NATIVE_PIPE_PATH</key>
+    <string>${RUN_DIR}/sky_mac.sock</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>StandardOutPath</key>
+  <string>${LOG_DIR}/stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>${LOG_DIR}/stderr.log</string>
+</dict>
+</plist>
+EOF
+  launchctl bootout "gui/$(id -u)/dev.kawase.sky-mac" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "${PLIST_PATH}" 2>/dev/null || launchctl load -w "${PLIST_PATH}" 2>/dev/null || true
+  launchctl kickstart -k "gui/$(id -u)/dev.kawase.sky-mac" 2>/dev/null || true
+  echo "[sky-computer-use-rs] started LaunchAgent dev.kawase.sky-mac (${RUN_DIR}/sky_mac.sock)."
+fi
+
 if [[ "${BINARIES_ONLY}" -eq 1 ]]; then
   echo "[sky-computer-use-rs] installed binaries into ${BIN_DIR} and skill into ${AGENTS_SKILL_DIR}."
   exit 0
@@ -279,6 +325,8 @@ env_block_codex = {
 if os_kind == "linux":
     env_block_codex["OAI_SKY_LINUX_BIN"] = f"{bin_dir}/{platform_bin}"
     env_block_codex["OAI_SKY_LINUX_CLIENT"] = "auto"
+elif os_kind == "macos":
+    env_block_codex["SKY_CUA_SERVICE_NATIVE_PIPE_PATH"] = f"{home}/.local/run/sky_mac.sock"
 
 # Non-Codex harnesses (Antigravity, Claude, Cursor, etc.) do not have a separate
 # Codex "commentary" channel, so omit Codex's ::browser-complete instructions.
