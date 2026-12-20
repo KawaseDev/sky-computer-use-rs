@@ -5,6 +5,7 @@ pub mod ax_tree;
 pub mod intervention;
 pub mod ipc;
 pub mod keys;
+pub mod mac_cursor;
 pub mod macos_native;
 pub mod overlay;
 pub mod policy;
@@ -39,6 +40,10 @@ pub use keys::{
     CG_EVENT_FLAG_MASK_ALTERNATE, CG_EVENT_FLAG_MASK_COMMAND, CG_EVENT_FLAG_MASK_CONTROL,
     CG_EVENT_FLAG_MASK_SHIFT, KeyChordError, MacModifiers, ParsedKeyChord, lookup_keysym,
     parse_key_chord, supported_keysym_count,
+};
+pub use mac_cursor::{
+    CursorCmd, CursorVisualState, MacCursorHandle, MacCursorMode, MacCursorPhysics,
+    MacCursorRenderer, mac_cursor_mode, parse_cursor_mode, run_macos_cursor_loop,
 };
 pub use macos_native::{
     CapturedScreenshot, MacBackend, MockMacBackend, NativeMacBackend, RecordedMockAction,

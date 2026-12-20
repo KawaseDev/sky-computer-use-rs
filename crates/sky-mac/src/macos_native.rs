@@ -13,6 +13,7 @@ use sky_protocol::{Direction, PasteFormat};
 use crate::ax_tree::{ElementFrame, MacUiElement};
 use crate::ipc::{AppModifyOperation, MacIpcError, MacServerErrorCode, TextSelectionMode};
 use crate::keys::ParsedKeyChord;
+use crate::mac_cursor::MacCursorHandle;
 
 /// Metadata for a running macOS application.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,11 +221,19 @@ pub fn parse_lsappinfo_list(
 /// `CoreGraphics` (`CGEvent*`, `CGWindowListCopyWindowInfo`), `ScreenCaptureKit`,
 /// `NSPasteboard`, and `AVFAudio`.
 #[derive(Debug, Default, Clone)]
-pub struct NativeMacBackend;
+pub struct NativeMacBackend {
+    cursor: Option<MacCursorHandle>,
+}
 
 impl NativeMacBackend {
     pub fn new() -> Self {
-        Self
+        Self { cursor: None }
+    }
+
+    pub fn with_cursor(cursor: MacCursorHandle) -> Self {
+        Self {
+            cursor: Some(cursor),
+        }
     }
 }
 
@@ -969,6 +978,10 @@ mod macos_ffi {
             duration_secs: Option<f64>,
             key_chord: Option<&ParsedKeyChord>,
         ) -> Result<(), MacIpcError> {
+            if let Some(ref cursor) = self.cursor {
+                cursor.move_to_and_wait(x as f32, y as f32);
+                cursor.click_pulse(x as f32, y as f32);
+            }
             let point = CGPoint { x, y };
             let (down_ty, up_ty, btn) = match mouse_button {
                 1 => (
@@ -1032,6 +1045,9 @@ mod macos_ffi {
             direction: Direction,
             pages: f64,
         ) -> Result<(), MacIpcError> {
+            if let Some(ref cursor) = self.cursor {
+                cursor.move_to_and_wait(x as f32, y as f32);
+            }
             let delta = (pages.max(0.05) * 400.0).round() as i32;
             let (dy, dx) = match direction {
                 Direction::Up => (delta, 0),
@@ -1071,6 +1087,10 @@ mod macos_ffi {
             from: [f64; 2],
             to: [f64; 2],
         ) -> Result<(), MacIpcError> {
+            if let Some(ref cursor) = self.cursor {
+                cursor.move_to_and_wait(from[0] as f32, from[1] as f32);
+                cursor.set_pressed(true);
+            }
             let start = CGPoint {
                 x: from[0],
                 y: from[1],
@@ -1094,6 +1114,9 @@ mod macos_ffi {
                         x: from[0] + (to[0] - from[0]) * t,
                         y: from[1] + (to[1] - from[1]) * t,
                     };
+                    if let Some(ref cursor) = self.cursor {
+                        cursor.move_to(pt.x as f32, pt.y as f32);
+                    }
                     let drag = CGEventCreateMouseEvent(
                         ptr::null(),
                         K_CG_EVENT_LEFT_MOUSE_DRAGGED,
@@ -1116,6 +1139,9 @@ mod macos_ffi {
                     CGEventPost(K_CG_HID_EVENT_TAP, up);
                     CFRelease(up as CFTypeRef);
                 }
+            }
+            if let Some(ref cursor) = self.cursor {
+                cursor.set_pressed(false);
             }
             Ok(())
         }
