@@ -853,3 +853,81 @@ async fn framing_limits_ndjson_loop_and_native_pipe_exchange() {
     assert_eq!(reply["result"]["protocolVersion"], 1);
     assert_eq!(server_task.await.unwrap(), None);
 }
+
+#[cfg(target_os = "windows")]
+#[test]
+fn win32_rejects_unimplemented_window_operations_before_hwnd_lookup() {
+    use crate::uia::WINDOWS_ACCESSIBILITY_UNAVAILABLE;
+    use crate::windows_native::{WindowsBackend, win32::Win32NativeBackend};
+
+    // No hook or live window. A null HWND would produce TARGET_UNAVAILABLE on lookup.
+    let backend = Win32NativeBackend::new();
+    let error = backend.capture_window_screenshot(0).unwrap_err();
+    assert!(error.contains("not implemented"), "{error}");
+    assert!(!backend.get_capture_border_access().granted);
+    assert!(backend.request_capture_border_access().is_err());
+
+    for error in [
+        backend.capture_uia_tree(0).unwrap_err(),
+        backend
+            .click_element(0, 1, MouseButton::Left, 1)
+            .unwrap_err(),
+        // Zero pages also keeps a regression to wheel input inert.
+        backend
+            .scroll_element(0, 1, Direction::Down, 0.0)
+            .unwrap_err(),
+        backend
+            .select_text(0, Some(1), Some(0), Some(1), None)
+            .unwrap_err(),
+        backend
+            .perform_secondary_action(0, 1, "Expand")
+            .unwrap_err(),
+    ] {
+        assert!(
+            error.starts_with(WINDOWS_ACCESSIBILITY_UNAVAILABLE),
+            "{error}"
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn win32_failed_capture_does_not_enable_desktop_input() {
+    use crate::windows_native::win32::Win32NativeBackend;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = ProtocolConfig {
+        full_desktop_enabled: true,
+        codex_home: dir.path().to_path_buf(),
+        ..ProtocolConfig::default()
+    };
+    let mut server = WindowsProtocolServer::new(Arc::new(Win32NativeBackend::new()), config);
+    let info = server.handle_ndjson_line(r#"{"id":1,"method":"service_info"}"#);
+    let caps = info.response["result"]["capabilities"].as_array().unwrap();
+    assert!(caps.contains(&json!("window3_v1")));
+    for cap in caps.iter().filter_map(Value::as_str) {
+        assert!(!cap.starts_with("windows_appshots_"));
+        assert!(!cap.starts_with("windows_capture_border_access_"));
+        assert!(!cap.starts_with("full_desktop_"));
+    }
+
+    let shot = server.handle_ndjson_line(r#"{"id":2,"method":"desktop_get_screenshot"}"#);
+    assert_eq!(shot.response["ok"], false);
+    assert!(
+        shot.response["error"]
+            .as_str()
+            .unwrap()
+            .contains("not implemented")
+    );
+    assert!(shot.response.get("result").is_none());
+
+    let diag = server.handle_ndjson_line(r#"{"id":3,"method":"diagnostic_state"}"#);
+    let state = &diag.response["result"];
+    assert_eq!(state["desktopHasScreenshot"], false);
+    assert_eq!(state["registeredScreenshots"], 0);
+    assert_eq!(state["activeDesktopOperations"], 0);
+
+    // Even a request with no coordinates must hit the screenshot guard first.
+    let click = server.handle_ndjson_line(r#"{"id":4,"method":"desktop_click"}"#);
+    assert_eq!(click.response["error"], DESKTOP_SCREENSHOT_REQUIRED_ERROR);
+}
