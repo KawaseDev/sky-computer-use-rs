@@ -110,6 +110,10 @@ pub trait WindowsBackend: Send + Sync {
     fn activate_window(&self, hwnd: u64) -> Result<NativeWindowInfo, String>;
 
     fn capture_uia_tree(&self, hwnd: u64) -> Result<UiaSnapshot, String>;
+    /// Whether clients can use appshots and screenshot-dependent desktop input.
+    fn is_screen_capture_supported(&self) -> bool {
+        true
+    }
     fn capture_window_screenshot(&self, hwnd: u64) -> Result<CapturedScreenshot, String>;
     fn capture_desktop_screenshot(&self) -> Result<(CapturedScreenshot, DesktopGeometry), String>;
     fn desktop_geometry(&self) -> Result<DesktopGeometry, String>;
@@ -933,10 +937,15 @@ impl WindowsBackend for MockWindowsBackend {
 pub mod win32 {
     use super::*;
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use crate::input::{VK_CONTROL, VK_ESCAPE};
     use crate::overlay::{WDA_EXCLUDEFROMCAPTURE, encode_pcm_wav_24khz_stereo_i16};
+    use crate::uia::WINDOWS_ACCESSIBILITY_UNAVAILABLE;
+
+    fn uia_unavailable(operation: &str) -> String {
+        format!("{WINDOWS_ACCESSIBILITY_UNAVAILABLE}: {operation} is not implemented on Win32")
+    }
 
     const SM_XVIRTUALSCREEN: i32 = 76;
     const SM_YVIRTUALSCREEN: i32 = 77;
@@ -1132,7 +1141,6 @@ pub mod win32 {
     }
 
     pub struct Win32NativeBackend {
-        shot_seq: AtomicU64,
         hook_handle: Mutex<Option<isize>>,
         audio_duration: Mutex<Option<u64>>,
     }
@@ -1146,7 +1154,6 @@ pub mod win32 {
     impl Win32NativeBackend {
         pub fn new() -> Self {
             Self {
-                shot_seq: AtomicU64::new(1),
                 hook_handle: Mutex::new(None),
                 audio_duration: Mutex::new(None),
             }
@@ -1289,69 +1296,22 @@ pub mod win32 {
             self.get_window_info(hwnd)
         }
 
-        fn capture_uia_tree(&self, hwnd: u64) -> Result<UiaSnapshot, String> {
-            let info = self.get_window_info(hwnd)?;
-            let title = info.title.clone().unwrap_or_default();
-            Ok(UiaSnapshot {
-                window_title: title.clone(),
-                app: info.app,
-                root: UiaNode::new(1, "Window").with_name(title),
-                selected_text: None,
-                document_text: None,
-            })
+        fn capture_uia_tree(&self, _hwnd: u64) -> Result<UiaSnapshot, String> {
+            Err(uia_unavailable("capture_uia_tree"))
         }
 
-        fn capture_window_screenshot(&self, hwnd: u64) -> Result<CapturedScreenshot, String> {
-            let info = self.get_window_info(hwnd)?;
-            let seq = self.shot_seq.fetch_add(1, Ordering::Relaxed);
-            let id = format!("win-shot-{hwnd}-{seq}");
-            let space = WindowsScreenshotSpace::new(
-                id.clone(),
-                info.width,
-                info.height,
-                info.left,
-                info.top,
-                info.width,
-                info.height,
-                info.dpi_scale(),
-            );
-            Ok(CapturedScreenshot {
-                id,
-                url: format!("data:image/png;base64,{MOCK_PNG_1X1_B64}"),
-                width: info.width,
-                height: info.height,
-                space,
-            })
+        fn is_screen_capture_supported(&self) -> bool {
+            false
+        }
+
+        fn capture_window_screenshot(&self, _hwnd: u64) -> Result<CapturedScreenshot, String> {
+            Err("Window screenshot capture is not implemented on Win32".to_string())
         }
 
         fn capture_desktop_screenshot(
             &self,
         ) -> Result<(CapturedScreenshot, DesktopGeometry), String> {
-            let geom = self.desktop_geometry()?;
-            let seq = self.shot_seq.fetch_add(1, Ordering::Relaxed);
-            let id = format!("desktop-shot-{seq}");
-            let w = geom.virtual_bounds.width.max(1) as u32;
-            let h = geom.virtual_bounds.height.max(1) as u32;
-            let space = WindowsScreenshotSpace::new(
-                id.clone(),
-                w,
-                h,
-                geom.virtual_bounds.left,
-                geom.virtual_bounds.top,
-                w,
-                h,
-                f64::from(geom.dpi_scale_percent) / 100.0,
-            );
-            Ok((
-                CapturedScreenshot {
-                    id,
-                    url: format!("data:image/png;base64,{MOCK_PNG_1X1_B64}"),
-                    width: w,
-                    height: h,
-                    space,
-                },
-                geom,
-            ))
+            Err("Desktop screenshot capture is not implemented on Win32".to_string())
         }
 
         fn desktop_geometry(&self) -> Result<DesktopGeometry, String> {
@@ -1381,15 +1341,12 @@ pub mod win32 {
         fn get_capture_border_access(&self) -> CaptureBorderAccessState {
             CaptureBorderAccessState {
                 granted: false,
-                status: "prompt".to_string(),
+                status: "unavailable".to_string(),
             }
         }
 
         fn request_capture_border_access(&self) -> Result<CaptureBorderAccessState, String> {
-            Ok(CaptureBorderAccessState {
-                granted: true,
-                status: "allowed".to_string(),
-            })
+            Err("Capture border access is not implemented on Win32".to_string())
         }
 
         fn click_point(
@@ -1421,13 +1378,12 @@ pub mod win32 {
 
         fn click_element(
             &self,
-            hwnd: u64,
+            _hwnd: u64,
             _element_id: u64,
             _button: MouseButton,
             _click_count: u32,
         ) -> Result<(), String> {
-            let _ = self.activate_window(hwnd)?;
-            Ok(())
+            Err(uia_unavailable("click_element"))
         }
 
         fn move_cursor(
@@ -1533,19 +1489,12 @@ pub mod win32 {
 
         fn scroll_element(
             &self,
-            hwnd: u64,
+            _hwnd: u64,
             _element_id: u64,
-            direction: Direction,
-            pages: f64,
+            _direction: Direction,
+            _pages: f64,
         ) -> Result<(), String> {
-            let delta = pages * 120.0;
-            let (sx, sy) = match direction {
-                Direction::Up => (0.0, -delta),
-                Direction::Down => (0.0, delta),
-                Direction::Left => (-delta, 0.0),
-                Direction::Right => (delta, 0.0),
-            };
-            self.scroll_point(Some(hwnd), 0, 0, sx, sy)
+            Err(uia_unavailable("scroll_element"))
         }
 
         fn press_key_chord(&self, hwnd: Option<u64>, chord: &KeyChord) -> Result<(), String> {
@@ -1668,24 +1617,22 @@ pub mod win32 {
 
         fn select_text(
             &self,
-            hwnd: u64,
+            _hwnd: u64,
             _element_id: Option<u64>,
             _start: Option<usize>,
             _end: Option<usize>,
             _text: Option<&str>,
         ) -> Result<(), String> {
-            let _ = self.activate_window(hwnd)?;
-            Ok(())
+            Err(uia_unavailable("select_text"))
         }
 
         fn perform_secondary_action(
             &self,
-            hwnd: u64,
+            _hwnd: u64,
             _element_id: u64,
             _action: &str,
         ) -> Result<(), String> {
-            let _ = self.activate_window(hwnd)?;
-            Ok(())
+            Err(uia_unavailable("perform_secondary_action"))
         }
 
         fn is_audio_supported(&self) -> bool {

@@ -618,16 +618,19 @@ impl WindowsProtocolServer {
     }
 
     fn handle_service_info(&self) -> Value {
-        let mut capabilities = vec![
-            "window3_v1",
-            "windows_appshots_v1",
-            "windows_appshots_v2",
-            "windows_capture_border_access_v1",
-        ];
+        let mut capabilities = vec!["window3_v1"];
+        let capture_supported = self.backend.is_screen_capture_supported();
+        if capture_supported {
+            capabilities.extend([
+                "windows_appshots_v1",
+                "windows_appshots_v2",
+                "windows_capture_border_access_v1",
+            ]);
+        }
         if self.backend.is_audio_supported() {
             capabilities.push("computer_audio_v1");
         }
-        if self.config.full_desktop_enabled {
+        if self.config.full_desktop_enabled && capture_supported {
             capabilities.push("full_desktop_pointer_v1");
             capabilities.push("full_desktop_timing_v1");
             capabilities.push("full_desktop_timing_v2");
@@ -1331,13 +1334,13 @@ impl WindowsProtocolServer {
 
     fn handle_desktop_get_screenshot(&mut self, params: &Value) -> Result<Value, HandlerError> {
         self.ensure_full_desktop_enabled()?;
-        let op_id = self
-            .desktop
-            .allocate_operation_id(extract_operation_id(params));
         let (shot, geom) = self
             .backend
             .capture_desktop_screenshot()
             .map_err(HandlerError::Message)?;
+        let op_id = self
+            .desktop
+            .allocate_operation_id(extract_operation_id(params));
         self.screenshot_spaces
             .insert(shot.id.clone(), shot.space.clone());
         self.desktop.has_screenshot = true;
